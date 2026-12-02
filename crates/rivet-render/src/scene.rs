@@ -276,6 +276,7 @@ pub struct SceneRenderer {
     shadow_globals_buf: wgpu::Buffer,
     model_buf: wgpu::Buffer,
     model_capacity: u64,
+    model_bytes: Vec<u8>,
     model_bgl: wgpu::BindGroupLayout,
     model_bg: wgpu::BindGroup,
     scene_bg: wgpu::BindGroup,
@@ -907,6 +908,7 @@ impl SceneRenderer {
             shadow_globals_buf,
             model_buf,
             model_capacity,
+            model_bytes: Vec::new(),
             model_bgl,
             model_bg,
             scene_bg,
@@ -1217,7 +1219,8 @@ impl SceneRenderer {
             );
             self.model_bg = model_bind_group(device, &self.model_bgl, &self.model_buf);
         }
-        let mut bytes = vec![0u8; (n * MODEL_STRIDE) as usize];
+        let bytes = &mut self.model_bytes;
+        bytes.resize((n * MODEL_STRIDE) as usize, 0);
         for (i, d) in draws.iter().enumerate() {
             let o = i * MODEL_STRIDE as usize;
             bytes[o..o + 64].copy_from_slice(bytemuck::bytes_of(&d.model));
@@ -1233,7 +1236,7 @@ impl SceneRenderer {
             bytes[o + 64..o + 80].copy_from_slice(bytemuck::cast_slice(&tint));
         }
         if !bytes.is_empty() {
-            queue.write_buffer(&self.model_buf, 0, &bytes);
+            queue.write_buffer(&self.model_buf, 0, bytes);
         }
     }
 

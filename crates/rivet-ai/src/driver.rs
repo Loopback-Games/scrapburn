@@ -136,7 +136,26 @@ impl BotDriver {
         speed_scale: f32,
         dt: f32,
     ) -> DriveInput {
-        let i = line.nearest(me.position);
+        self.drive_at(
+            me,
+            params,
+            (line, line.nearest(me.position)),
+            others,
+            speed_scale,
+            dt,
+        )
+    }
+
+    /// Drives using the nearest point already found for this kart on this tick.
+    pub fn drive_at(
+        &mut self,
+        me: &VehicleState,
+        params: &VehicleParams,
+        (line, i): (&RacingLine, usize),
+        others: &[Vec3],
+        speed_scale: f32,
+        dt: f32,
+    ) -> DriveInput {
         let f = me.forward();
         let f = Vec3::new(f.x, 0.0, f.z).normalize_or(Vec3::Z);
         let signed_speed = me.speed();

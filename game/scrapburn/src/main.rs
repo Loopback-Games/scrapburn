@@ -12,6 +12,16 @@ fn main() -> ExitCode {
         env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
     )
     .init();
+    let _release_lease = match scrapburn::update::launch_installed() {
+        Ok(scrapburn::update::Launch::Forwarded(status)) => {
+            return ExitCode::from(status.code().unwrap_or(1) as u8);
+        }
+        Ok(scrapburn::update::Launch::Run(lease)) => lease,
+        Err(e) => {
+            eprintln!("opening the installed release: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let args = match scrapburn::args::parse(
         std::env::args().skip(1),
         std::env::var("RIVET_ADAPTER").ok(),

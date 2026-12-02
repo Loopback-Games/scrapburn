@@ -26,8 +26,8 @@ const REEL_ACCEL: f32 = 45.0;
 const REEL_MAX: f32 = 1.2;
 /// The reel can't drag a kart faster than this (m/s).
 const REEL_MAX_SPEED: f32 = 44.0;
-const SLINGSHOT: (f32, f32) = (10.0, 0.8);
-const YANK_KEEP: f32 = 0.6;
+pub(crate) const SLINGSHOT: (f32, f32) = (10.0, 0.8);
+pub(crate) const YANK_KEEP: f32 = 0.6;
 
 /// Plasma Orb cruise speed (m/s): well clear of a kart on its biggest boost (38 + 14), so
 /// nobody can outrun one, not even the racer who fired it.
@@ -501,9 +501,12 @@ impl Combat {
                     let to = racers[tg].state.position - racers[o].state.position;
                     hook.pos = racers[tg].state.position + Vec3::Y * 0.6;
                     let t = t + dt;
-                    let owner = &mut racers[o].state;
+                    let racer = &mut racers[o];
+                    let owner = &mut racer.state;
+                    let before = owner.velocity;
                     owner.velocity += to.normalize_or_zero() * REEL_ACCEL * dt;
                     owner.velocity = owner.velocity.clamp_length_max(REEL_MAX_SPEED);
+                    racer.reel_impulse += owner.velocity - before;
                     if to.length() < 5.0 || t > REEL_MAX {
                         owner.boost_speed = owner.boost_speed.max(SLINGSHOT.0);
                         owner.boost_timer = owner.boost_timer.max(SLINGSHOT.1);

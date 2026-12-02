@@ -78,7 +78,8 @@ weapons; each player drives their own kart locally, so steering feels immediate 
 - **Join:** Multiplayer, then type the address (`100.64.0.2`, `my-desktop`, `host:port`), or open
   **Tailscale** and pick one of your online peers.
 - In the lobby the host can choose **Single Track** or **Circuit**. Everyone advances to the next
-  circuit round when the host picks **Next Race**.
+  circuit round when the host picks **Next Race**. A circuit keeps its starting grid for
+  all rounds. Guests who connect mid-circuit wait in the lobby for the next event.
 - On the command line: `just run --host` or `just run --join 100.64.0.2`. Add
   `--name RUSTY` to override your saved name. First-time drivers receive a name like `RACER 4F`.
 
@@ -170,8 +171,10 @@ release.
 A packaged install (one with a `scrapburn.release` file beside the game) checks for a
 newer release when it starts, in the background and with a short timeout, so it plays
 the same offline. When one exists, the title screen offers **UPDATE TO vX.Y.Z**. The
-game then downloads the zip for its platform, checks it against `SHA256SUMS`, swaps it
-into the install folder and restarts. Saves live in the user data folder and are not
+game then downloads the zip for its platform, checks it against `SHA256SUMS`, and publishes the complete
+package under `.scrapburn-releases/vX.Y.Z` before restarting. The original executable
+launches the newest installed version. Updates keep the preceding release for rollback
+and preserve older versions while a game instance is using them. Saves live in the user data folder and are not
 touched. Set `SCRAPBURN_NO_UPDATE=1` to turn the updater off. Builds run from a source
 checkout never update.
 

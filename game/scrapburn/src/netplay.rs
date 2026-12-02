@@ -17,7 +17,7 @@ use crate::combat::{CombatEvent, CombatNet, ItemKind};
 use crate::race::{Phase, Race, RaceEvent};
 
 /// Identifies Scrapburn and its network protocol version ("NAI" + version).
-pub const GAME_ID: u32 = 0x4e41_4905;
+pub const GAME_ID: u32 = 0x4e41_4906;
 /// Default UDP port (a nod to the arena shooters of old).
 pub const DEFAULT_PORT: u16 = 27960;
 /// Remote players per host (the host makes eight).
@@ -30,6 +30,18 @@ const EVENT_LOG: usize = 96;
 const TAG_KART: u8 = 1;
 const TAG_LOBBY: u8 = 2;
 const TAG_SNAPSHOT: u8 = 3;
+const TAG_WITHDRAW: u8 = 4;
+// State datagrams end with a sequence shared across lobby and race transitions.
+const STATE_BUDGET: usize = MAX_PAYLOAD - 4;
+
+fn newer(sequence: u32, previous: Option<u32>) -> bool {
+    previous.is_none_or(|p| (1..1 << 31).contains(&sequence.wrapping_sub(p)))
+}
+
+fn sequenced(data: &[u8]) -> Option<(&[u8], u32)> {
+    let (body, tail) = data.split_last_chunk::<4>()?;
+    Some((body, u32::from_le_bytes(*tail)))
+}
 
 // --- Codec ---------------------------------------------------------------------------------
 
@@ -436,6 +448,7 @@ pub struct Snapshot {
     pub you: u8,
     pub names: Vec<String>,
     pub human_seats: u16,
+    pub reel_impulse: Vec3,
     /// Countdown seconds left, or 0 once racing.
     pub countdown: f32,
     pub time: f64,
@@ -470,7 +483,7 @@ impl Snapshot {
     /// as space allows (events left out are resent, since clients acknowledge them).
     pub fn encode(&self) -> Vec<u8> {
         let bytes = self.encode_with(true);
-        if bytes.len() <= MAX_PAYLOAD {
+        if bytes.len() <= STATE_BUDGET {
             bytes
         } else {
             // Never send an oversized datagram: drop the extras (events are resent later).
@@ -483,6 +496,7 @@ impl Snapshot {
         w.u8(TAG_SNAPSHOT).u32(self.race_id);
         put_setup(&mut w, &self.setup);
         w.u8(self.you);
+        put_vec3(&mut w, self.reel_impulse);
         put_names(&mut w, &self.names);
         w.f32(self.countdown).f64(self.time);
         w.u8(self.racers.len() as u8);
@@ -519,7 +533,7 @@ impl Snapshot {
         let hooks = if extras { c.hooks.len().min(8) } else { 0 };
         // Room left after orbs, hooks, the counts and at least a few events.
         let fixed = orbs * 13 + hooks * 15 + 3 + 4 + 1 + 2 + 4 * MAX_EVENT_BYTES;
-        let room = MAX_PAYLOAD.saturating_sub(w.len() + fixed);
+        let room = STATE_BUDGET.saturating_sub(w.len() + fixed);
         let nails = if extras {
             c.nails.len().min(room / 24).min(255)
         } else {
@@ -542,7 +556,7 @@ impl Snapshot {
             w.u8(t.map_or(255, |t| t as u8));
             w.u8(0);
         }
-        let room = MAX_PAYLOAD.saturating_sub(w.len() + 7);
+        let room = STATE_BUDGET.saturating_sub(w.len() + 7);
         let events = if extras {
             self.events.len().min(room / MAX_EVENT_BYTES).min(255)
         } else {
@@ -560,6 +574,7 @@ impl Snapshot {
         let race_id = r.u32()?;
         let setup = get_setup(r)?;
         let you = r.u8()?;
+        let reel_impulse = get_vec3(r)?;
         let names = get_names(r)?;
         let countdown = r.f32()?.clamp(0.0, 30.0);
         let time = r.f64()?;
@@ -640,6 +655,7 @@ impl Snapshot {
             setup,
             you,
             names,
+            reel_impulse,
             human_seats: if r.is_empty() {
                 1 | (1 << you)
             } else {
@@ -695,6 +711,10 @@ pub struct NetHost {
     pub host_name: String,
     /// Race seat of each peer slot while racing.
     seats: Vec<Option<usize>>,
+    circuit_seats: Vec<Option<usize>>,
+    circuit_size: usize,
+    sequence: u32,
+    received: Vec<Option<u32>>,
     race_id: u32,
     in_race: bool,
     events: VecDeque<(u32, RaceEvent)>,
@@ -718,6 +738,10 @@ impl NetHost {
             setup,
             host_name: rivet_net::clean_name(host_name),
             seats: vec![None; MAX_PEERS],
+            circuit_seats: vec![None; MAX_PEERS],
+            circuit_size: 0,
+            sequence: 0,
+            received: vec![None; MAX_PEERS],
             race_id: 0,
             in_race: false,
             events: VecDeque::new(),
@@ -748,7 +772,11 @@ impl NetHost {
 
     /// Racers for a race with `rivals` set in the menu: everyone connected, bots fill the rest.
     pub fn racer_count(&self) -> usize {
-        (self.setup.rivals as usize + 1).max(self.player_count())
+        if self.setup.circuit.is_some_and(|c| c.round > 0) && self.circuit_size > 0 {
+            self.circuit_size
+        } else {
+            (self.setup.rivals as usize + 1).max(self.player_count())
+        }
     }
 
     /// Seats connected players in `race` (the host is seat 0) and starts sending snapshots.
@@ -761,8 +789,22 @@ impl NetHost {
         let peers: Vec<(PeerId, String)> =
             self.link.peers().map(|(p, n)| (p, n.to_string())).collect();
         race.racers[0].name = self.host_name.clone().into();
+        let continuing = self.setup.circuit.is_some_and(|c| c.round > 0);
+        if !continuing {
+            self.circuit_seats.fill(None);
+            self.circuit_size = race.racers.len();
+        }
         for (k, (peer, name)) in peers.into_iter().enumerate() {
-            let seat = k + 1;
+            let slot = peer.0 as usize;
+            let seat = if continuing {
+                let Some(seat) = self.circuit_seats[slot] else {
+                    continue;
+                };
+                seat
+            } else {
+                self.circuit_seats[slot] = Some(k + 1);
+                k + 1
+            };
             if seat >= race.racers.len() {
                 break;
             }
@@ -787,6 +829,8 @@ impl NetHost {
                 HostEvent::Joined { name, .. } => notes.push(HostNote::Joined(name)),
                 HostEvent::Left { peer } => {
                     let slot = peer.0 as usize;
+                    self.circuit_seats[slot] = None;
+                    self.received[slot] = None;
                     notes.push(HostNote::Left(format!("PLAYER {}", slot + 2)));
                     if let (Some(seat), Some(race)) = (self.seats[slot].take(), race.as_deref_mut())
                     {
@@ -796,7 +840,24 @@ impl NetHost {
                 }
                 HostEvent::Message { peer, data } => {
                     let slot = peer.0 as usize;
-                    let Ok(msg) = KartMsg::decode(&data) else {
+                    let Some((data, seq)) = sequenced(&data) else {
+                        continue;
+                    };
+                    if !newer(seq, self.received[slot]) {
+                        continue;
+                    }
+                    if data.first() == Some(&TAG_WITHDRAW) {
+                        if data.get(1..) == Some(&self.race_id.to_le_bytes()) && self.in_race {
+                            self.received[slot] = Some(seq);
+                            if let (Some(seat), Some(race)) =
+                                (self.seats[slot].take(), race.as_deref_mut())
+                            {
+                                race.make_bot(seat);
+                            }
+                        }
+                        continue;
+                    }
+                    let Ok(msg) = KartMsg::decode(data) else {
                         continue;
                     };
                     if !self.in_race || msg.race_id != self.race_id {
@@ -805,6 +866,7 @@ impl NetHost {
                     let (Some(seat), Some(race)) = (self.seats[slot], race.as_deref_mut()) else {
                         continue;
                     };
+                    self.received[slot] = Some(seq);
                     race.racers[seat].steering = msg.steering;
                     race.racers[seat].equip(self.setup.compatible_design(msg.design as usize));
                     race.push_remote_state(seat, msg.state);
@@ -836,11 +898,12 @@ impl NetHost {
 
     /// Sends every peer the lobby or a race snapshot.
     pub fn send(&mut self, race: Option<&Race>) {
+        self.sequence = self.sequence.wrapping_add(1);
         let names = self.names();
         let peers: Vec<PeerId> = self.link.peers().map(|(p, _)| p).collect();
-        for peer in peers {
+        for (index, peer) in peers.into_iter().enumerate() {
             let slot = peer.0 as usize;
-            let bytes = match (self.in_race, race, self.seats[slot]) {
+            let mut bytes = match (self.in_race, race, self.seats[slot]) {
                 (true, Some(race), Some(seat)) => {
                     let pending: Vec<&(u32, RaceEvent)> = self
                         .events
@@ -864,10 +927,11 @@ impl NetHost {
                 _ => Lobby {
                     setup: self.setup,
                     names: names.clone(),
-                    you: (slot + 1) as u8,
+                    you: (index + 1) as u8,
                 }
                 .encode(),
             };
+            bytes.extend(self.sequence.to_le_bytes());
             let _ = self.link.send(peer, &bytes);
         }
     }
@@ -886,6 +950,7 @@ pub fn snapshot(
         race_id,
         setup,
         you,
+        reel_impulse: race.racers[you as usize].reel_impulse,
         human_seats: race.racers.iter().enumerate().fold(0, |mask, (i, kart)| {
             mask | (u16::from(kart.remote || race.player == Some(i)) << i)
         }),
@@ -939,6 +1004,8 @@ pub struct ClientView {
     /// Ticks since the last snapshot.
     stale: u32,
     seen_hits: Option<u8>,
+    last_host_time: Option<f64>,
+    reel_impulse: Vec3,
 }
 
 impl ClientView {
@@ -952,12 +1019,21 @@ impl ClientView {
             err: vec![Vec3::ZERO; racers],
             stale: 0,
             seen_hits: None,
+            last_host_time: None,
+            reel_impulse: Vec3::ZERO,
         }
     }
 
     /// Applies a snapshot to the client's copy of the race. Returns the race events not seen
     /// before, oldest first.
     pub fn apply(&mut self, race: &mut Race, snap: &Snapshot) -> Vec<RaceEvent> {
+        // Compare host observations; the displayed race clock extrapolates between them.
+        let host_time = snap.time - f64::from(snap.countdown);
+        if self.race_id != snap.race_id || self.last_host_time.is_some_and(|last| host_time < last)
+        {
+            return Vec::new();
+        }
+        let initialized = self.last_host_time.replace(host_time).is_some();
         let n = race.racers.len().min(snap.racers.len());
         self.human_seats = snap.human_seats;
         race.time = snap.time;
@@ -984,6 +1060,10 @@ impl ClientView {
             r.last_lap = s.last_lap;
             r.best_lap = s.best_lap;
             if i == self.you {
+                if initialized {
+                    r.state.velocity += snap.reel_impulse - self.reel_impulse;
+                }
+                self.reel_impulse = snap.reel_impulse;
                 // Weapon hits the host saw land on this kart.
                 match self.seen_hits {
                     Some(seen) if seen != s.hits => {
@@ -1019,6 +1099,23 @@ impl ClientView {
         for (k, e) in snap.events.iter().enumerate() {
             let id = snap.first_event.wrapping_add(k as u32);
             if id.wrapping_sub(self.last_event).wrapping_sub(1) < 1 << 30 {
+                let own = &mut race.racers[self.you].state;
+                match *e {
+                    RaceEvent::Combat(CombatEvent::Slingshot { racer })
+                        if initialized && racer == self.you =>
+                    {
+                        let (speed, duration) = crate::combat::SLINGSHOT;
+                        own.boost_speed = own.boost_speed.max(speed);
+                        own.boost_timer = own.boost_timer.max(duration);
+                    }
+                    RaceEvent::Combat(CombatEvent::Hit {
+                        victim,
+                        item: ItemKind::Harpoon,
+                    }) if initialized && victim == self.you => {
+                        own.velocity *= crate::combat::YANK_KEEP
+                    }
+                    _ => {}
+                }
                 out.push(*e);
                 self.last_event = id;
             }
@@ -1065,12 +1162,16 @@ pub enum ClientNote {
 /// The joining side of an online game.
 pub struct NetClient {
     link: Client,
+    sequence: u32,
+    received: Option<u32>,
     pub fires: u32,
 }
 
 impl NetClient {
     pub fn connect(server: SocketAddr, name: &str) -> std::io::Result<Self> {
         Ok(Self {
+            sequence: 0,
+            received: None,
             link: Client::connect(server, name, GAME_ID, Instant::now())?,
             fires: 0,
         })
@@ -1091,11 +1192,24 @@ impl NetClient {
                 ClientEvent::Connected { .. } => notes.push(ClientNote::Connected),
                 ClientEvent::Rejected { reason } => notes.push(ClientNote::Rejected(reason)),
                 ClientEvent::Lost => notes.push(ClientNote::Lost),
-                ClientEvent::Message { data } => match ToClient::decode(&data) {
-                    Ok(ToClient::Lobby(l)) => notes.push(ClientNote::Lobby(l)),
-                    Ok(ToClient::Snapshot(s)) => notes.push(ClientNote::Snapshot(s)),
-                    Err(e) => log::debug!("dropped a bad packet from the host: {e}"),
-                },
+                ClientEvent::Message { data } => {
+                    let Some((body, seq)) = sequenced(&data) else {
+                        continue;
+                    };
+                    if !newer(seq, self.received) {
+                        continue;
+                    }
+                    let note = match ToClient::decode(body) {
+                        Ok(ToClient::Lobby(l)) => ClientNote::Lobby(l),
+                        Ok(ToClient::Snapshot(s)) => ClientNote::Snapshot(s),
+                        Err(e) => {
+                            log::debug!("dropped a bad packet from the host: {e}");
+                            continue;
+                        }
+                    };
+                    self.received = Some(seq);
+                    notes.push(note);
+                }
             }
         }
         notes
@@ -1118,7 +1232,19 @@ impl NetClient {
             ack: view.last_event,
             race_id: view.race_id,
         };
-        let _ = self.link.send(&msg.encode(), now);
+        self.send(msg.encode(), now);
+    }
+
+    pub fn withdraw(&mut self, race_id: u32, now: Instant) {
+        let mut msg = vec![TAG_WITHDRAW];
+        msg.extend(race_id.to_le_bytes());
+        self.send(msg, now);
+    }
+
+    fn send(&mut self, mut msg: Vec<u8>, now: Instant) {
+        self.sequence = self.sequence.wrapping_add(1);
+        msg.extend(self.sequence.to_le_bytes());
+        let _ = self.link.send(&msg, now);
     }
 }
 
@@ -1364,6 +1490,93 @@ mod tests {
     }
 
     #[test]
+    fn an_older_host_observation_cannot_rewind_the_view() {
+        let track = build_graybox_loop();
+        let mut race = Race::new(&track, 2, true, 3);
+        race.phase = Phase::Racing;
+        race.time = 11.0;
+        let mut snap = snapshot(&race, 1, setup(), 1, 1, vec![]);
+        let mut view = ClientView::new(1, 1, 2);
+        view.apply(&mut race, &snap);
+        snap.time = 10.0;
+        view.apply(&mut race, &snap);
+        assert_eq!(race.time, 11.0);
+    }
+
+    #[test]
+    fn sequence_order_survives_wrap() {
+        assert!(newer(0, Some(u32::MAX)));
+        assert!(!newer(u32::MAX, Some(0)));
+        assert!(!newer(0, Some(0)));
+    }
+
+    #[test]
+    fn harpoon_impulses_survive_packet_loss_and_events_apply_once() {
+        let track = build_graybox_loop();
+        let mut race = Race::new(&track, 2, true, 3);
+        let mut view = ClientView::new(1, 1, 2);
+        let mut snap = snapshot(&race, 1, setup(), 1, 1, vec![]);
+        view.apply(&mut race, &snap);
+        snap.reel_impulse = Vec3::X * 10.0;
+        snap.events = vec![
+            RaceEvent::Combat(CombatEvent::Slingshot { racer: 1 }),
+            RaceEvent::Combat(CombatEvent::Hit {
+                victim: 1,
+                item: ItemKind::Harpoon,
+            }),
+        ];
+        let ToClient::Snapshot(decoded) = ToClient::decode(&snap.encode()).unwrap() else {
+            panic!()
+        };
+        view.apply(&mut race, &decoded);
+        assert_eq!(
+            race.racers[1].state.velocity,
+            Vec3::X * 10.0 * crate::combat::YANK_KEEP
+        );
+        assert_eq!(race.racers[1].state.boost_timer, crate::combat::SLINGSHOT.1);
+        let velocity = race.racers[1].state.velocity;
+        race.racers[1].state.boost_timer = 0.1;
+        view.apply(&mut race, &decoded);
+        assert_eq!(race.racers[1].state.velocity, velocity);
+        assert_eq!(race.racers[1].state.boost_timer, 0.1);
+    }
+
+    #[test]
+    fn circuit_seats_survive_a_disconnect_and_slot_reuse() {
+        let track = build_graybox_loop();
+        let mut host = NetHost::bind(0, setup(), "Host").unwrap();
+        host.setup.circuit = Some(Default::default());
+        let addr = SocketAddr::from(([127, 0, 0, 1], host.port()));
+        let join = |host: &mut NetHost, name| {
+            let mut client = NetClient::connect(addr, name).unwrap();
+            for _ in 0..200 {
+                client.poll(Instant::now());
+                host.poll(Instant::now(), None);
+                if client.connected() {
+                    return client;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            panic!("guest did not connect");
+        };
+        let first = join(&mut host, "First");
+        let _second = join(&mut host, "Second");
+        let mut race = Race::new(&track, host.racer_count(), true, 3);
+        host.start(&mut race);
+        drop(first);
+        let _late = join(&mut host, "Late");
+        let circuit = host.setup.circuit.as_mut().unwrap();
+        circuit.round = 1;
+        circuit.points[2] = 10;
+        let mut next = Race::new(&track, host.racer_count(), true, 3);
+        host.start(&mut next);
+        assert_eq!(next.racers[2].name, "Second");
+        assert_eq!(host.setup.circuit.unwrap().points[2], 10);
+        assert!(!next.racers[1].remote);
+        assert_eq!(host.seats[0], None);
+    }
+
+    #[test]
     fn other_karts_glide_toward_corrections() {
         let t = build_graybox_loop();
         let host = Race::new(&t, 2, true, 3);
@@ -1464,6 +1677,37 @@ mod tests {
         }));
         assert_eq!(race.racers[1].design, 5);
         assert_eq!(race.racers[1].steering, -1.);
+
+        // A delayed lobby and an older race snapshot cannot undo the current state.
+        let mut delayed = lobby.encode();
+        delayed.extend(client.received.unwrap().wrapping_sub(1).to_le_bytes());
+        host.link.send(PeerId(0), &delayed).unwrap();
+        let mut older = snap.encode();
+        older.extend(client.received.unwrap().wrapping_sub(2).to_le_bytes());
+        host.link.send(PeerId(0), &older).unwrap();
+        host.send(Some(&race));
+        assert!(wait(&mut || {
+            let notes = client.poll(Instant::now());
+            assert!(
+                notes
+                    .iter()
+                    .all(|n| matches!(n, ClientNote::Snapshot(s) if s.racers[1].design == 5))
+            );
+            !notes.is_empty()
+        }));
+
+        client.withdraw(snap.race_id, Instant::now());
+        assert!(wait(&mut || {
+            host.poll(Instant::now(), Some(&mut race));
+            !race.racers[1].remote
+        }));
+        assert!(race.racers[1].bot.is_some());
+        assert_eq!(host.player_count(), 2);
+        host.send(Some(&race));
+        assert!(wait(&mut || client
+            .poll(Instant::now())
+            .iter()
+            .any(|n| matches!(n, ClientNote::Lobby(_)))));
     }
 
     #[test]

@@ -254,7 +254,33 @@ mod gpu_tests {
             additive: &[spark],
             alpha: &[dust],
         };
-        r.render(&device, &queue, &mut enc, &view_tex, &v, &content, None);
+        let mut timer = crate::GpuTimer::new(&device, &queue);
+        r.render(
+            &device,
+            &queue,
+            &mut enc,
+            &view_tex,
+            &v,
+            &content,
+            timer.as_mut(),
+        );
+        if let Some(t) = &mut timer {
+            drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("end of timed frame"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view_tex,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: t.end_writes(),
+                ..Default::default()
+            }));
+            t.resolve(&mut enc);
+        }
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("smoke readback"),
             size: 256 * 64,
@@ -278,6 +304,9 @@ mod gpu_tests {
             },
         );
         queue.submit([enc.finish()]);
+        if let Some(t) = &mut timer {
+            t.after_submit();
+        }
         readback.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
         device
             .poll(wgpu::PollType::Wait {
@@ -285,6 +314,14 @@ mod gpu_tests {
                 timeout: None,
             })
             .expect("poll");
+        if let Some(t) = &mut timer {
+            assert!(t.poll_ms(&device).is_some());
+            assert_eq!(
+                t.poll_ms(&device),
+                None,
+                "a completed frame is counted once"
+            );
+        }
         let data = readback.get_mapped_range(..).expect("mapped");
         let center = &data[32 * 256 + 32 * 4..32 * 256 + 32 * 4 + 4];
         let corner = &data[2 * 256 + 2 * 4..2 * 256 + 2 * 4 + 4];
