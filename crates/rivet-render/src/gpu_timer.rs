@@ -24,7 +24,6 @@ pub struct GpuTimer {
     period_ns: f32,
     current: Option<usize>,
     next: usize,
-    last_ms: Option<f32>,
 }
 
 impl GpuTimer {
@@ -60,7 +59,6 @@ impl GpuTimer {
             period_ns: queue.get_timestamp_period(),
             current: None,
             next: 0,
-            last_ms: None,
         })
     }
 
@@ -113,14 +111,15 @@ impl GpuTimer {
     /// Collects finished readbacks; returns the most recent GPU pass time in ms.
     pub fn poll_ms(&mut self, device: &wgpu::Device) -> Option<f32> {
         let _ = device.poll(wgpu::PollType::Poll);
-        for s in &self.slots {
+        let mut fresh = None;
+        for s in self.slots.iter().cycle().skip(self.next).take(SLOTS) {
             match s.state.load(Ordering::Acquire) {
                 MAPPED => {
                     if let Ok(view) = s.readback.get_mapped_range(..) {
                         let t: [u64; 2] = bytemuck::pod_read_unaligned(&view[..16]);
                         drop(view);
                         if t[1] > t[0] {
-                            self.last_ms = Some((t[1] - t[0]) as f32 * self.period_ns / 1.0e6);
+                            fresh = Some((t[1] - t[0]) as f32 * self.period_ns / 1.0e6);
                         }
                     }
                     s.readback.unmap();
@@ -130,6 +129,6 @@ impl GpuTimer {
                 _ => {}
             }
         }
-        self.last_ms
+        fresh
     }
 }

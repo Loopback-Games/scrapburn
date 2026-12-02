@@ -5,7 +5,6 @@ use rivet_ai::{BotDriver, RacingLine};
 use rivet_physics::{DriveInput, VehicleParams, VehicleState, collide_karts, step_graded};
 
 use crate::combat::{Combat, CombatEvent};
-use crate::controls::HopLatch;
 use crate::laps::{LapEvent, LapTracker};
 use crate::track::Track;
 
@@ -121,6 +120,8 @@ pub struct Racer {
     /// Weapon hits the host has applied to this (remote) kart, and the latest hit's spin
     /// seconds and kept speed share, so the owner's machine can apply it.
     pub hits: u32,
+    /// Running sum of host-authored harpoon velocity impulses.
+    pub reel_impulse: Vec3,
     pub last_hit: (f32, f32),
     incoming: Option<VehicleState>,
     /// Seconds spent moving against the track direction.
@@ -128,7 +129,6 @@ pub struct Racer {
     stuck: f32,
     /// Seconds spent far off the track.
     off_track: f32,
-    hop: HopLatch,
 }
 
 impl Racer {
@@ -235,12 +235,12 @@ impl Race {
                     out: false,
                     remote: false,
                     hits: 0,
+                    reel_impulse: Vec3::ZERO,
                     last_hit: (0.0, 1.0),
                     incoming: None,
                     wrong: 0.0,
                     stuck: 0.0,
                     off_track: 0.0,
-                    hop: HopLatch::default(),
                 }
             })
             .collect();
@@ -332,16 +332,15 @@ impl Race {
     }
 
     /// Accumulates time spent moving backwards along the track.
-    fn track_direction(line: &RacingLine, r: &mut Racer, dt: f32) {
-        let along = r
-            .state
-            .velocity
-            .dot(line.tangent(line.nearest(r.state.position)));
+    fn track_direction(line: &RacingLine, r: &mut Racer, dt: f32) -> usize {
+        let nearest = line.nearest(r.state.position);
+        let along = r.state.velocity.dot(line.tangent(nearest));
         r.wrong = if along < -WRONG_WAY_SPEED {
             r.wrong + dt
         } else {
             (r.wrong - dt * 3.0).max(0.0)
         };
+        nearest
     }
 
     /// Seat `i` belongs to a player on another machine.
@@ -423,11 +422,7 @@ impl Race {
             let near: Vec<Vec3> = others.iter().map(|o| o.0).collect();
             bot.drive(&r.state, &r.params, line, &near, 1.0, dt)
         } else {
-            r.hop.press(input.hop);
-            DriveInput {
-                hop: r.hop.take(),
-                ..input
-            }
+            input
         };
         r.steering = input.steer;
         step_kart(&mut r.state, &r.params, input, track, dt);
@@ -501,7 +496,7 @@ impl Race {
         r.wrong = 0.0;
     }
 
-    /// One fixed tick. `player_input.hop` is latched until a tick consumes it.
+    /// One fixed tick, consuming this tick's input.
     pub fn step(&mut self, track: &Track, player_input: DriveInput, dt: f32) -> Vec<RaceEvent> {
         let mut events = Vec::new();
         let racing = match self.phase {
@@ -538,9 +533,7 @@ impl Race {
         for i in 0..self.racers.len() {
             let progress = self.progress(i, track);
             let r = &mut self.racers[i];
-            if racing {
-                Self::track_direction(&self.line, r, dt);
-            }
+            let nearest = racing.then(|| Self::track_direction(&self.line, r, dt));
             r.prev = r.state.clone();
             if r.out {
                 continue;
@@ -567,13 +560,10 @@ impl Race {
                     .filter(|(j, _)| *j != i)
                     .map(|(_, p)| *p)
                     .collect();
-                Some(bot.drive(&r.state, &r.params, &self.line, &others, scale, dt))
+                nearest
+                    .map(|i| bot.drive_at(&r.state, &r.params, (&self.line, i), &others, scale, dt))
             } else {
-                r.hop.press(player_input.hop);
-                Some(DriveInput {
-                    hop: r.hop.take(),
-                    ..player_input
-                })
+                Some(player_input)
             };
             if let Some(input) = input {
                 r.steering = input.steer;

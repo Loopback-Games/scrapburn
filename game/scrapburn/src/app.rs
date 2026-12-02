@@ -366,6 +366,7 @@ struct Game {
     bench: Option<Bench>,
     screenshot: Option<std::path::PathBuf>,
     steer: SteerRamp,
+    hop: scrapburn::controls::HopLatch,
     /// The look-behind binding is held while driving.
     look_behind: bool,
     effects: Vec<Effects>,
@@ -718,6 +719,7 @@ impl Game {
             bench: args.bench.map(Bench::new),
             screenshot: args.screenshot.clone(),
             steer: SteerRamp::default(),
+            hop: Default::default(),
             look_behind: false,
             effects: (0..n).map(|_| Effects::new()).collect(),
             leans: vec![0.0; n],
@@ -890,11 +892,38 @@ impl Game {
     }
 
     fn start(&mut self, session: Session) {
+        // Hosting: everyone connected gets a seat; bots fill the rest.
+        let race = if let (Net::Host(h), Session::Play(mode)) = (&mut self.net, session) {
+            h.setup = RaceSetup {
+                design: self.settings.loadout.design as u8,
+                track: self.settings.track as u8,
+                elimination: mode == Mode::Elimination,
+                laps: self.settings.prefs.gameplay.laps as u8,
+                rivals: self.settings.prefs.gameplay.rivals as u8,
+                circuit: self.circuit,
+            };
+            let count = h.racer_count();
+            let mut race = if mode == Mode::Elimination {
+                Race::new_elimination(&self.track, count, true)
+            } else {
+                Race::new(&self.track, count, true, self.settings.prefs.gameplay.laps)
+            };
+            h.start(&mut race);
+            race
+        } else {
+            Self::make_race(&self.track, session, &self.settings, self.bench.is_some())
+        };
+        self.enter_race(session, race);
+    }
+
+    fn enter_race(&mut self, session: Session, race: Race) {
         if matches!(session, Session::Attract) {
             self.circuit = None;
         }
         self.session = session;
-        self.race = Self::make_race(&self.track, session, &self.settings, self.bench.is_some());
+        self.race = race;
+        self.frame_events.clear();
+        self.hop = Default::default();
         self.haptic_watch.reset();
         self.fit_race_buffers();
         self.recorder = GhostRecorder::default();
@@ -914,27 +943,10 @@ impl Game {
         menu.lobby_elimination = self.menu.lobby_elimination;
         menu.event = self.menu.event;
         menu.circuit_next = self.circuit.is_some_and(|c| !c.is_final());
-        self.menu = menu;
-        // Hosting: everyone connected gets a seat; bots fill the rest.
-        if let (Net::Host(h), Session::Play(mode)) = (&mut self.net, session) {
-            h.setup = RaceSetup {
-                design: self.settings.loadout.design as u8,
-                track: self.settings.track as u8,
-                elimination: mode == Mode::Elimination,
-                laps: self.settings.prefs.gameplay.laps as u8,
-                rivals: self.settings.prefs.gameplay.rivals as u8,
-                circuit: self.circuit,
-            };
-            let count = h.racer_count();
-            self.race = if mode == Mode::Elimination {
-                Race::new_elimination(&self.track, count, true)
-            } else {
-                Race::new(&self.track, count, true, self.settings.prefs.gameplay.laps)
-            };
-            h.start(&mut self.race);
-            self.haptic_watch.reset();
-            self.fit_race_buffers();
+        if let Updating::Offered(release, _) = &self.update {
+            menu.update = Some(release.version.to_string());
         }
+        self.menu = menu;
     }
 
     /// Starts a race in `mode`: one race on the equipped track, or round one of a circuit.
@@ -1274,9 +1286,18 @@ impl Game {
         if let Net::Host(h) = &mut self.net {
             h.end_race();
         }
-        if let Net::Client { view, sat_out, .. } = &mut self.net {
+        if let Net::Client {
+            link,
+            view,
+            sat_out,
+            ..
+        } = &mut self.net
+        {
             // Sit out the rest of this race instead of being pulled back in.
             *sat_out = view.take().map(|v| v.race_id);
+            if let Some(id) = *sat_out {
+                link.withdraw(id, Instant::now());
+            }
         }
         self.start(Session::Attract);
         self.menu.go(Screen::Lobby);
@@ -1287,14 +1308,13 @@ impl Game {
         self.circuit = snap.setup.circuit;
         if snap.setup.track as usize != self.settings.track {
             self.settings.track = snap.setup.track as usize;
-            self.load_track();
+            self.load_track_assets();
         }
         let mode = if snap.setup.elimination {
             Mode::Elimination
         } else {
             Mode::Race
         };
-        self.start(Session::Play(mode));
         let n = snap.racers.len();
         let you = snap.you as usize;
         let mut race = if snap.setup.elimination {
@@ -1308,10 +1328,8 @@ impl Game {
         }
         race.racers[you].state = snap.racers[you].state.clone();
         race.racers[you].prev = race.racers[you].state.clone();
-        self.race = race;
-        self.haptic_watch.reset();
-        self.fit_race_buffers();
-        self.race.racers[you].equip(snap.setup.compatible_design(self.settings.loadout.design));
+        race.racers[you].equip(snap.setup.compatible_design(self.settings.loadout.design));
+        self.enter_race(Session::Play(mode), race);
         if let Net::Client { view, .. } = &mut self.net {
             *view = Some(ClientView::new(you, snap.race_id, n));
         }
@@ -1381,10 +1399,15 @@ impl Game {
                 }
             }
             ClientNote::Snapshot(snap) => {
-                let fresh = match &self.net {
+                let fresh = match &mut self.net {
                     Net::Client {
-                        sat_out: Some(id), ..
-                    } if *id == snap.race_id => return,
+                        link,
+                        sat_out: Some(id),
+                        ..
+                    } if *id == snap.race_id => {
+                        link.withdraw(*id, Instant::now());
+                        return;
+                    }
                     Net::Client { view: Some(v), .. } => v.race_id != snap.race_id,
                     Net::Client { view: None, .. } => true,
                     _ => return,
@@ -1455,8 +1478,8 @@ impl Game {
             BestGhost::from_ghost(self.ghost_file.as_deref().and_then(scrapburn::ghost::load));
     }
 
-    /// Rebuilds geometry, scenery and the race for the selected track.
-    fn load_track(&mut self) {
+    /// Rebuilds the geometry and scenery for the selected track.
+    fn load_track_assets(&mut self) {
         self.track = build_track(&TRACKS[self.settings.track % TRACKS.len()]);
         self.track_meshes = [&self.track.road, &self.track.terrain, &self.track.props]
             .map(|m| GpuMesh::new(&self.ctx.device, m));
@@ -1465,6 +1488,10 @@ impl Game {
         self.flame_fx = ParticleSystem::new(1500);
         self.scene.lighting = scrapburn::track::lighting(self.track.id);
         self.load_ghost();
+    }
+
+    fn load_track(&mut self) {
+        self.load_track_assets();
         // Rebuilding the attract race must preserve the browser and its return destination.
         let browser = matches!(self.session, Session::Attract).then(|| self.menu.clone());
         self.start(self.session);
@@ -1795,8 +1822,17 @@ impl Game {
         };
         self.frame_events.clear();
         self.net_poll(now);
+        if playing {
+            self.hop.press(input.hop);
+        } else {
+            self.hop = Default::default();
+        }
         if simulate {
             for _ in 0..steps {
+                let input = DriveInput {
+                    hop: self.hop.take(),
+                    ..input
+                };
                 if let Net::Client {
                     link,
                     view: Some(view),

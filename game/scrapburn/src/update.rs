@@ -1,12 +1,7 @@
-//! In-game updates from GitHub Releases.
+//! Verified, side-by-side updates from GitHub Releases.
 //!
-//! A packaged install (one with a [`MARKER`] file beside the executable) asks GitHub
-//! for the latest release once per launch. When the player accepts, the archive for
-//! this platform is downloaded over HTTPS, checked against the release's
-//! `SHA256SUMS`, unpacked beside the install, and swapped in by renaming: the files
-//! being replaced move into `.update/old` and are deleted on the next launch. Renaming
-//! works on a running executable on both Linux and Windows, so the game can install
-//! the update itself and then start the new copy.
+//! The original executable remains the entry point. A single atomic rename publishes a
+//! complete release directory; launchers ignore the private download and extraction area.
 
 mod zip;
 
@@ -29,7 +24,8 @@ pub const MARKER: &str = "scrapburn.release";
 pub const DISABLE_ENV: &str = "SCRAPBURN_NO_UPDATE";
 const SUMS: &str = "SHA256SUMS";
 /// Staging directory inside the install.
-const STAGING: &str = ".update";
+const RELEASES: &str = ".scrapburn-releases";
+const STAGING: &str = "incoming";
 const MAX_ARCHIVE: u64 = 2 << 30;
 const MAX_UNPACKED: u64 = 4 << 30;
 const MAX_METADATA: u64 = 1 << 20;
@@ -142,9 +138,114 @@ pub fn install_dir() -> Option<PathBuf> {
     if std::env::var_os(DISABLE_ENV).is_some() || archive_name("v0.0.0").is_none() {
         return None;
     }
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    package_root(&std::env::current_exe().ok()?.canonicalize().ok()?)
+}
+
+fn package_root(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
-    dir.join(MARKER).is_file().then(|| dir.to_path_buf())
+    if !dir.join(MARKER).is_file() {
+        return None;
+    }
+    if dir
+        .parent()?
+        .file_name()
+        .is_some_and(|name| name == RELEASES)
+        && dir.file_name()?.to_str().and_then(Version::parse).is_some()
+    {
+        return dir.parent()?.parent().map(Path::to_owned);
+    }
+    Some(dir.to_owned())
+}
+
+fn game_exe(dir: &Path) -> PathBuf {
+    dir.join(format!("scrapburn{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Discover complete published packages, ignoring partial extractions and unrelated files.
+fn installed(dir: &Path) -> io::Result<Vec<(Version, PathBuf)>> {
+    let entries = match fs::read_dir(dir.join(RELEASES)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut releases = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if let Some(version) = entry.file_name().to_str().and_then(Version::parse)
+            && entry.file_type()?.is_dir()
+            && game_exe(&path).is_file()
+            && fs::read_to_string(path.join(MARKER))
+                .ok()
+                .is_some_and(|tag| Version::parse(tag.trim()) == Some(version))
+        {
+            releases.push((version, path));
+        }
+    }
+    releases.sort_unstable_by_key(|(version, _)| *version);
+    Ok(releases)
+}
+
+pub enum Launch {
+    /// Hold a shared lock for the lifetime of a running side-by-side release.
+    Run(Option<File>),
+    Forwarded(std::process::ExitStatus),
+}
+
+/// Select an already installed update before loading assets or opening the window.
+/// On Unix exec preserves signals, pipes and PID for callers such as the race helper.
+pub fn launch_installed() -> io::Result<Launch> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let Some(dir) = package_root(&exe) else {
+        return Ok(Launch::Run(None));
+    };
+    let lease = if exe.parent() == Some(&dir) {
+        None
+    } else {
+        let file = File::open(lease_path(exe.parent().ok_or(io::ErrorKind::InvalidInput)?))?;
+        file.lock_shared()?;
+        Some(file)
+    };
+    let Some((version, selected)) = installed(&dir)?.pop() else {
+        return Ok(Launch::Run(lease));
+    };
+    if version <= Version::current() || game_exe(&selected) == exe {
+        return Ok(Launch::Run(lease));
+    }
+    let mut command = std::process::Command::new(game_exe(&selected));
+    command.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    let error = {
+        use std::os::unix::process::CommandExt;
+        command.exec()
+    };
+    #[cfg(not(unix))]
+    let error = match command.status() {
+        Ok(status) => return Ok(Launch::Forwarded(status)),
+        Err(error) => error,
+    };
+    log::warn!("starting the installed update failed, using this release: {error}");
+    Ok(Launch::Run(lease))
+}
+
+fn install_lock(dir: &Path) -> io::Result<File> {
+    let store = dir.join(RELEASES);
+    fs::create_dir_all(&store)?;
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(store.join("install.lock"))?;
+    lock.try_lock().map_err(io::Error::from)?;
+    Ok(lock)
+}
+
+fn clear_staging(staging: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(staging) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 /// The archive `tools/package.py` names for `tag` on this platform.
@@ -166,8 +267,12 @@ pub fn archive_name(tag: &str) -> Option<String> {
 /// Checks for a newer release on a background thread.
 pub fn spawn_check(dir: PathBuf) -> Receiver<Event> {
     spawn(move |_| {
-        // The previous update's leftovers, now that the old executable has exited.
-        let _ = fs::remove_dir_all(dir.join(STAGING));
+        let staging = dir.join(RELEASES).join(STAGING);
+        if staging.exists()
+            && let Ok(_lock) = install_lock(&dir)
+        {
+            clear_staging(&staging)?;
+        }
         Ok(match check(Version::current())? {
             Some(release) => Event::Available(release),
             None => Event::Current,
@@ -289,15 +394,59 @@ fn parse_release(
     }))
 }
 
-/// Downloads, verifies and swaps in `release`. Returns the new executable.
+/// Downloads, verifies and publishes `release`. Returns the new executable.
 pub fn install(
     release: &Release,
     dir: &Path,
     progress: &dyn Fn(u8),
 ) -> Result<PathBuf, UpdateError> {
-    let staging = dir.join(STAGING);
-    let _ = fs::remove_dir_all(&staging);
+    let _lock = install_lock(dir)?;
+    let staging = dir.join(RELEASES).join(STAGING);
+    clear_staging(&staging)?;
+    let mut previous = installed(dir)?;
+    if let Some((version, active)) = previous.pop()
+        && version >= release.version
+    {
+        return Ok(game_exe(&active));
+    }
     fs::create_dir_all(&staging)?;
+    let result = download_and_publish(release, dir, &staging, progress);
+    if result.is_ok() {
+        // Keep the preceding version for rollback and any older instance still playing.
+        for (_, obsolete) in previous {
+            if let Err(e) = retire(&obsolete, &staging) {
+                log::debug!("keeping {}: {e}", obsolete.display());
+            }
+        }
+    }
+    if let Err(e) = clear_staging(&staging) {
+        log::warn!("cleaning update staging: {e}");
+    }
+    result
+}
+
+// A sibling lock can stay open while the package directory is renamed on Windows.
+fn lease_path(package: &Path) -> PathBuf {
+    package.with_added_extension("lock")
+}
+
+// The caller owns the install lock. Moving into staging makes interrupted cleanup retryable.
+fn retire(obsolete: &Path, staging: &Path) -> io::Result<()> {
+    let lock = lease_path(obsolete);
+    let lease = File::open(&lock)?;
+    lease.try_lock().map_err(io::Error::from)?;
+    let name = obsolete.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::rename(obsolete, staging.join(name))?;
+    drop(lease);
+    fs::remove_file(lock)
+}
+
+fn download_and_publish(
+    release: &Release,
+    dir: &Path,
+    staging: &Path,
+    progress: &dyn Fn(u8),
+) -> Result<PathBuf, UpdateError> {
     // No overall cap: a large download on a slow link is fine while data flows.
     let agent = agent(None);
     let mut sums = String::new();
@@ -330,12 +479,12 @@ pub fn install(
     if actual != expected {
         return Err(UpdateError::Checksum);
     }
-    unpack_and_swap(&archive, &release.tag, dir)
+    publish(&archive, &release.tag, dir)
 }
 
-/// Unpacks a verified archive and swaps its contents into `dir`.
-fn unpack_and_swap(archive: &Path, tag: &str, dir: &Path) -> Result<PathBuf, UpdateError> {
-    let staging = dir.join(STAGING);
+/// Publishes the verified package with a single same-filesystem rename.
+fn publish(archive: &Path, tag: &str, dir: &Path) -> Result<PathBuf, UpdateError> {
+    let staging = dir.join(RELEASES).join(STAGING);
     let unpacked = staging.join("new");
     fs::create_dir_all(&staging)?;
     zip::extract(archive, &unpacked, MAX_UNPACKED)?;
@@ -350,8 +499,11 @@ fn unpack_and_swap(archive: &Path, tag: &str, dir: &Path) -> Result<PathBuf, Upd
     if !root.join(&exe_name).is_file() || marker.trim() != tag {
         return Err(UpdateError::Incomplete("the game"));
     }
-    swap(&root, dir, &staging.join("old"))?;
-    Ok(dir.join(exe_name))
+    let version = Version::parse(tag).ok_or(UpdateError::BadReply)?;
+    let destination = dir.join(RELEASES).join(version.to_string());
+    File::create(lease_path(&destination))?;
+    fs::rename(root, &destination)?;
+    Ok(destination.join(exe_name))
 }
 
 /// Streams `body` to `path`, returning its SHA-256 as lowercase hex.
@@ -394,36 +546,6 @@ fn expected_sum(sums: &str, name: &str) -> Option<String> {
         (file == name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             .then(|| hash.to_ascii_lowercase())
     })
-}
-
-/// Moves every top-level entry of `new` into `dir`, first moving any entry it
-/// replaces into `old`. On failure, everything already moved is put back.
-fn swap(new: &Path, dir: &Path, old: &Path) -> io::Result<()> {
-    fs::create_dir_all(old)?;
-    let mut names: Vec<_> = fs::read_dir(new)?
-        .map(|e| e.map(|e| e.file_name()))
-        .collect::<io::Result<_>>()?;
-    names.sort();
-    // (from, to) renames done so far, undone in reverse on failure.
-    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut step = |from: PathBuf, to: PathBuf| -> io::Result<()> {
-        fs::rename(&from, &to)?;
-        done.push((from, to));
-        Ok(())
-    };
-    let result = names.iter().try_for_each(|name| {
-        let target = dir.join(name);
-        if target.symlink_metadata().is_ok() {
-            step(target.clone(), old.join(name))?;
-        }
-        step(new.join(name), target)
-    });
-    if result.is_err() {
-        for (from, to) in done.iter().rev() {
-            let _ = fs::rename(to, from);
-        }
-    }
-    result
 }
 
 #[cfg(test)]
@@ -521,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn installs_by_swapping_and_keeps_unrelated_files() {
+    fn publishes_the_whole_release_and_preserves_the_original() {
         let dir = scratch("update-swap");
         let exe = format!("scrapburn{}", std::env::consts::EXE_SUFFIX);
         fs::write(dir.join(&exe), b"old game").unwrap();
@@ -543,19 +665,23 @@ mod tests {
             ]),
         )
         .unwrap();
-        let installed = unpack_and_swap(&archive, "v0.2.0", &dir).unwrap();
-        assert_eq!(installed, dir.join(&exe));
-        assert_eq!(fs::read(dir.join(&exe)).unwrap(), b"new game");
-        assert!(dir.join("assets/new.png").is_file());
-        assert!(
-            !dir.join("assets/gone.png").exists(),
-            "the old assets folder is replaced"
-        );
+        let installed = publish(&archive, "v0.2.0", &dir).unwrap();
+        let selected = game_exe(&super::installed(&dir).unwrap().pop().unwrap().1);
+        assert_eq!(selected, installed);
+        assert_eq!(package_root(&selected).unwrap(), dir);
+        assert_eq!(fs::read(&selected).unwrap(), b"new game");
+        let active = selected.parent().unwrap();
+        assert!(active.join("assets/new.png").is_file());
+        assert!(!active.join("assets/gone.png").exists());
+        assert_eq!(fs::read(dir.join(&exe)).unwrap(), b"old game");
         assert_eq!(fs::read(dir.join("notes.txt")).unwrap(), b"mine");
-        assert_eq!(
-            fs::read(dir.join(STAGING).join("old").join(&exe)).unwrap(),
-            b"old game"
-        );
+        let lease = File::open(lease_path(active)).unwrap();
+        lease.lock_shared().unwrap();
+        let staging = dir.join(RELEASES).join(STAGING);
+        assert!(retire(active, &staging).is_err());
+        drop(lease);
+        retire(active, &staging).unwrap();
+        assert!(super::installed(&dir).unwrap().is_empty());
     }
 
     #[test]
@@ -576,30 +702,24 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            unpack_and_swap(&archive, "v0.2.0", &dir),
+            publish(&archive, "v0.2.0", &dir),
             Err(UpdateError::Incomplete(_))
         ));
         assert_eq!(fs::read(dir.join(&exe)).unwrap(), b"old game");
     }
 
     #[test]
-    fn a_failed_swap_puts_everything_back() {
-        let dir = scratch("update-rollback");
-        let new = dir.join("new");
-        fs::create_dir_all(new.join("b")).unwrap();
-        fs::write(new.join("a"), b"new a").unwrap();
-        fs::write(new.join("b/x"), b"new b").unwrap();
-        fs::write(dir.join("a"), b"old a").unwrap();
-        fs::create_dir_all(dir.join("b")).unwrap();
-        fs::write(dir.join("b/y"), b"old b").unwrap();
-        // `a` swaps cleanly; moving `b` aside then fails because a non-empty `old/b`
-        // is already there (renaming onto it fails on Linux and Windows alike).
-        fs::create_dir_all(dir.join("old/b")).unwrap();
-        fs::write(dir.join("old/b/occupied"), b"").unwrap();
-        assert!(swap(&new, &dir, &dir.join("old")).is_err());
-        assert_eq!(fs::read(dir.join("a")).unwrap(), b"old a");
-        assert_eq!(fs::read(dir.join("b/y")).unwrap(), b"old b");
-        assert_eq!(fs::read(new.join("a")).unwrap(), b"new a");
-        assert!(!dir.join("old/a").exists());
+    fn interrupted_staging_is_invisible_and_locked_against_concurrent_writers() {
+        let dir = scratch("update-interrupted");
+        let lock = install_lock(&dir).unwrap();
+        let staging = dir.join(RELEASES).join(STAGING);
+        fs::create_dir_all(staging.join("new")).unwrap();
+        fs::write(game_exe(&staging), b"incomplete").unwrap();
+        assert!(install_lock(&dir).is_err());
+        assert!(installed(&dir).unwrap().is_empty());
+        drop(lock);
+        let _retry = install_lock(&dir).unwrap();
+        clear_staging(&staging).unwrap();
+        assert!(!staging.exists());
     }
 }
