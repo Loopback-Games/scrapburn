@@ -3,6 +3,8 @@
 
 mod app;
 mod garage;
+#[cfg(target_os = "linux")]
+mod idle;
 mod tailcat;
 
 use std::process::ExitCode;

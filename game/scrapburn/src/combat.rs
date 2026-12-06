@@ -21,6 +21,7 @@ const NAIL_HIT_RADIUS: f32 = 1.3;
 const NAIL_SPIN: (f32, f32) = (0.6, 0.75);
 
 pub(crate) const GRENADE_FUSE: f32 = 3.0;
+const GRENADE_CONTACT: f32 = 1.65;
 const GRENADE_RADIUS: f32 = 12.0;
 
 pub const SHOCK_RADIUS: f32 = 9.0;
@@ -188,14 +189,18 @@ fn hash(seed: u32) -> f32 {
     ((h ^ (h >> 16)) & 0xffff) as f32 / 65_536.0
 }
 
-/// Only the last of at least two active racers gets the 8% orb roll.
+/// The last active racer in a contested race favors forward weapons.
 pub fn roll_item(pos: usize, racers: usize, seed: u32) -> ItemKind {
-    let mut roll = hash(seed);
+    let roll = hash(seed);
     if pos == racers && racers > 1 {
-        if roll < 0.08 {
-            return ItemKind::PlasmaOrb;
-        }
-        roll = (roll - 0.08) / 0.92;
+        return match roll {
+            r if r < 0.36 => ItemKind::Harpoon,
+            r if r < 0.65 => ItemKind::Nailer,
+            r if r < 0.85 => ItemKind::PlasmaOrb,
+            r if r < 0.93 => ItemKind::Scattershot,
+            r if r < 0.98 => ItemKind::Shockwave,
+            _ => ItemKind::HolyGrenade,
+        };
     }
     let progress = pos.saturating_sub(1) as f32 / racers.saturating_sub(1).max(1) as f32;
     let nail = 0.35 - 0.15 * progress;
@@ -529,7 +534,17 @@ impl Combat {
 
         self.grenades.retain_mut(|grenade| {
             grenade.fuse -= dt;
-            if grenade.fuse > 0. {
+            let touched = standings.iter().copied().any(|i| {
+                let delta = racers[i].state.position - grenade.pos;
+                // A wall can shorten the drop. The owner must leave and drive back into it.
+                let entered = i != grenade.owner
+                    || racers[i].prev.position.distance_squared(grenade.pos)
+                        > GRENADE_CONTACT.powi(2);
+                entered
+                    && delta.length_squared() <= GRENADE_CONTACT.powi(2)
+                    && !obstructed(world, grenade.pos, delta)
+            });
+            if grenade.fuse > 0. && !touched {
                 return true;
             }
             events.push(CombatEvent::HolyBlast { pos: grenade.pos });
@@ -855,7 +870,7 @@ mod tests {
     }
 
     #[test]
-    fn orb_is_rare_and_exclusive_to_last_in_a_contested_race() {
+    fn orb_is_exclusive_to_last_in_a_contested_race() {
         let count = |pos, racers| {
             (0..10000u32)
                 .filter(|&s| roll_item(pos, racers, s) == ItemKind::PlasmaOrb)
@@ -866,7 +881,7 @@ mod tests {
             for place in 1..racers {
                 assert_eq!(count(place, racers), 0);
             }
-            assert!((700..900).contains(&count(racers, racers)));
+            assert!((1850..2150).contains(&count(racers, racers)));
         }
         assert!((0..1000u32).any(|s| roll_item(1, 8, s) == ItemKind::Nailer));
     }
@@ -1002,6 +1017,56 @@ mod tests {
         assert!(race.combat.grenades.is_empty());
         assert!(race.racers[0].state.spin > 0.);
         assert_eq!(race.racers[1].state.spin, 0.);
+    }
+
+    #[test]
+    fn rival_contact_triggers_one_early_blast() {
+        let mut race = duel(8.);
+        let line = RacingLine::new(track().centerline.clone());
+        let world = TriMesh::new(vec![], vec![], 8.);
+        race.combat.grenades.push(Grenade {
+            pos: race.racers[0].state.position,
+            fuse: GRENADE_FUSE,
+            owner: 1,
+        });
+        let events = race
+            .combat
+            .step(&mut race.racers, &[1, 0], &line, &world, 1. / 60.);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, CombatEvent::HolyBlast { .. }))
+                .count(),
+            1
+        );
+        assert!(race.racers[0].state.spin > 0.);
+        assert!(race.combat.grenades.is_empty());
+    }
+
+    #[test]
+    fn last_place_keeps_all_items_and_favors_forward_weapons() {
+        let mut counts = [0; 6];
+        let items = [
+            ItemKind::Harpoon,
+            ItemKind::Nailer,
+            ItemKind::PlasmaOrb,
+            ItemKind::Scattershot,
+            ItemKind::Shockwave,
+            ItemKind::HolyGrenade,
+        ];
+        for seed in 0..10000 {
+            let rolled = roll_item(8, 8, seed);
+            counts[items.iter().position(|&item| item == rolled).unwrap()] += 1;
+        }
+        for (count, target) in counts
+            .into_iter()
+            .zip([3600_i32, 2900, 2000, 800, 500, 200])
+        {
+            assert!(
+                (count - target).abs() < 150,
+                "observed {count}, expected about {target}"
+            );
+        }
     }
 
     #[test]

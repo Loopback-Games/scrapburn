@@ -578,12 +578,14 @@ impl Race {
             }
 
             if racing {
-                if let Some(LapEvent::Lap { number, time }) = r.laps.update(
-                    r.prev.position,
-                    r.state.position,
-                    &track.checkpoints,
-                    self.time,
-                ) {
+                if r.finish.is_none()
+                    && let Some(LapEvent::Lap { number, time }) = r.laps.update(
+                        r.prev.position,
+                        r.state.position,
+                        &track.checkpoints,
+                        self.time,
+                    )
+                {
                     r.last_lap = Some(time);
                     r.best_lap = Some(r.best_lap.map_or(time, |b| b.min(time)));
                     events.push(RaceEvent::Lap {
@@ -591,7 +593,7 @@ impl Race {
                         number,
                         time,
                     });
-                    if number >= self.laps_to_win && r.finish.is_none() {
+                    if number >= self.laps_to_win {
                         self.finished += 1;
                         r.finish = Some((self.finished, self.time));
                         events.push(RaceEvent::Finish {

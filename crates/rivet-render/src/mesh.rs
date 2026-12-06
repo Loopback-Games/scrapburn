@@ -207,6 +207,7 @@ mod gpu_tests {
                 specular: 0.1,
                 gloss: 16.0,
                 triplanar_scale: 0.1,
+                surface_layer: None,
             }],
         );
         let target = device.create_texture(&wgpu::TextureDescriptor {

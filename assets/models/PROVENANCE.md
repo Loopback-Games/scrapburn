@@ -3,6 +3,7 @@
 | File | Source | Processing |
 |---|---|---|
 | karts/scrapper.glb | Tripo (tripo-v3.1, textured, detailed), 2026-11-25, task `kart-medium-c2-c569b4c4`, candidate 2 of 2 | `tools/blender/prepare_model.py`: joined, decimated 1,468,792 → 24,000 triangles, base color only at 1024×1024 JPEG |
+| karts/scrapper-surface.png | Same selected Scrapper source, original normal and metallic-roughness textures | 1024×1024 RGBA. Red and green hold tangent-space normal XY, blue holds roughness, and alpha holds metallic. RGB is sRGB-encoded for the material texture array. |
 | karts/warrig.glb | Tripo (tripo-v3.1, textured, detailed), 2026-11-26, task `kart-heavy-c1-e5324fc5`, candidate 1 of 2 | `tools/blender/prepare_model.py`: decimated to 24,000 triangles, base color at 1024×1024 |
 | karts/speedster.glb | Tripo (tripo-v3.1, textured, detailed), 2026-11-26, task `kart-light-c1-794377c3`, candidate 1 of 2 | `tools/blender/prepare_model.py`: decimated to 24,000 triangles, base color at 1024×1024 |
 | karts/north-star-570.glb | Loopback Games models, `assets/vehicles/north-star-570/parts/glb/north_star_570_game.glb` | Game-density export, copied intact |

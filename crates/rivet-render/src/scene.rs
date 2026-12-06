@@ -14,6 +14,7 @@ const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MODEL_STRIDE: u64 = 256;
+const SHADOW_RADIUS: f32 = 70.0;
 const MAX_MATERIALS: usize = 48;
 /// Bloom starts at this HDR brightness (soft knee below it).
 const BLOOM_THRESHOLD: f32 = 1.4;
@@ -125,6 +126,7 @@ pub struct Draw<'a> {
     pub mesh: &'a GpuMesh,
     pub model: Mat4,
     pub casts_shadow: bool,
+    pub visible: bool,
     pub joints: Option<[Mat4; 2]>,
     /// Linear color multiplier (paint variants); `[1.0; 3]` for none.
     pub tint: [f32; 3],
@@ -137,6 +139,7 @@ impl<'a> Draw<'a> {
             mesh,
             model,
             casts_shadow: true,
+            visible: true,
             joints: None,
             tint: [1.0; 3],
         }
@@ -149,6 +152,8 @@ pub struct MaterialShading {
     pub specular: f32,
     pub gloss: f32,
     pub triplanar_scale: f32,
+    /// Optional texture layer containing tangent normal XY, roughness, and metallic.
+    pub surface_layer: Option<u32>,
 }
 
 #[repr(C)]
@@ -245,6 +250,7 @@ struct Targets {
     output_size: (u32, u32),
     scene_color: wgpu::TextureView,
     scene_depth: wgpu::TextureView,
+    particle_depth: wgpu::BindGroup,
     bloom: Vec<(wgpu::TextureView, (u32, u32))>,
     ldr: Option<wgpu::TextureView>,
     /// prefilter, down[1..], up[..], composite, fxaa
@@ -299,6 +305,7 @@ pub struct SceneRenderer {
     kawase_up_pipeline: wgpu::RenderPipeline,
     particle_add_pipeline: wgpu::RenderPipeline,
     particle_alpha_pipeline: wgpu::RenderPipeline,
+    particle_depth_layout: wgpu::BindGroupLayout,
     particle_buf: wgpu::Buffer,
     particle_capacity: u64,
     targets: Targets,
@@ -668,10 +675,24 @@ impl SceneRenderer {
             multiview_mask: None,
             cache: None,
         });
+        let particle_depth_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("particle depth layout"),
+                entries: &[texture_entry(
+                    1,
+                    wgpu::TextureViewDimension::D2,
+                    wgpu::TextureSampleType::Depth,
+                )],
+            });
+        let particle_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("particle layout"),
+            bind_group_layouts: &[Some(&scene_bgl), Some(&particle_depth_layout)],
+            immediate_size: 0,
+        });
         let particle_pipeline = |label: &str, fs: &str, blend: wgpu::BlendState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&sky_layout),
+                layout: Some(&particle_layout),
                 vertex: wgpu::VertexState {
                     module: &scene_module,
                     entry_point: Some("vs_particle"),
@@ -679,13 +700,7 @@ impl SceneRenderer {
                     compilation_options: Default::default(),
                 },
                 primitive: Default::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
+                depth_stencil: None,
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &scene_module,
@@ -828,7 +843,12 @@ impl SceneRenderer {
         );
         let mut params = [Vec4::new(0.0, 16.0, 0.125, 0.0); MAX_MATERIALS];
         for (i, s) in shading.iter().take(MAX_MATERIALS).enumerate() {
-            params[i] = Vec4::new(s.specular, s.gloss, s.triplanar_scale, 0.0);
+            params[i] = Vec4::new(
+                s.specular,
+                s.gloss,
+                s.triplanar_scale,
+                s.surface_layer.map_or(0., |layer| (layer + 1) as f32),
+            );
         }
         queue.write_buffer(&material_buf, 0, bytemuck::cast_slice(&params));
 
@@ -901,6 +921,7 @@ impl SceneRenderer {
             &post_bgl,
             &post_sampler,
             &black_view,
+            &particle_depth_layout,
         );
         Self {
             settings,
@@ -931,6 +952,7 @@ impl SceneRenderer {
             kawase_up_pipeline,
             particle_add_pipeline,
             particle_alpha_pipeline,
+            particle_depth_layout,
             particle_buf,
             particle_capacity,
             targets,
@@ -1058,10 +1080,19 @@ impl SceneRenderer {
         post_bgl: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         black: &wgpu::TextureView,
+        particle_layout: &wgpu::BindGroupLayout,
     ) -> Targets {
         let scene_size = scaled_size(output_size.0, output_size.1, settings.render_scale);
         let scene_color = render_texture(device, "scene color", scene_size, HDR_FORMAT);
         let scene_depth = render_texture(device, "scene depth", scene_size, DEPTH_FORMAT);
+        let particle_depth = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particle scene depth"),
+            layout: particle_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&scene_depth),
+            }],
+        });
         let bloom: Vec<_> = bloom_sizes(scene_size.0, scene_size.1, settings.bloom_levels)
             .into_iter()
             .map(|s| (render_texture(device, "bloom", s, HDR_FORMAT), s))
@@ -1147,6 +1178,7 @@ impl SceneRenderer {
             output_size,
             scene_color,
             scene_depth,
+            particle_depth,
             bloom,
             ldr,
             post_groups: PostGroups {
@@ -1159,6 +1191,19 @@ impl SceneRenderer {
             },
             backdrop,
         }
+    }
+
+    fn light_matrix(&self, focus: Vec3) -> Mat4 {
+        shadow::light_view_proj(
+            self.lighting.sun_dir,
+            focus,
+            SHADOW_RADIUS,
+            self.settings.shadow_size,
+        )
+    }
+
+    pub fn shadow_frustum(&self, focus: Vec3) -> crate::Frustum {
+        crate::Frustum::from_view_proj(&self.light_matrix(focus))
     }
 
     pub fn settings(&self) -> QualitySettings {
@@ -1180,6 +1225,7 @@ impl SceneRenderer {
             &self.post_bgl,
             &self.post_sampler,
             &self.black_view,
+            &self.particle_depth_layout,
         );
         self.backdrop.invalidate();
     }
@@ -1282,9 +1328,7 @@ impl SceneRenderer {
     ) {
         let draws = content.draws;
         let l = self.lighting;
-        let radius = 70.0;
-        let light_vp =
-            shadow::light_view_proj(l.sun_dir, view.focus, radius, self.settings.shadow_size);
+        let light_vp = self.light_matrix(view.focus);
         let view_proj = view.proj * view.view;
         let globals = Globals {
             view_proj,
@@ -1301,7 +1345,7 @@ impl SceneRenderer {
             ambient_ground: l.ambient_ground.extend(0.0),
             fog: l.fog_color.extend(l.fog_density),
             // y: shadow depth units per meter (the light frustum is 5 radii deep).
-            fog_params: Vec4::new(l.fog_height_falloff, 1.0 / (radius * 5.0), 0.0, 0.0),
+            fog_params: Vec4::new(l.fog_height_falloff, 1.0 / (SHADOW_RADIUS * 5.0), 0.0, 0.0),
             cam_right: view.view.row(0).truncate().normalize().extend(0.0),
             cam_up: view.view.row(1).truncate().normalize().extend(0.0),
         };
@@ -1384,7 +1428,7 @@ impl SceneRenderer {
                     view: &self.targets.scene_depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
+                        store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
                 }),
@@ -1397,7 +1441,7 @@ impl SceneRenderer {
             for (i, d) in draws
                 .iter()
                 .enumerate()
-                .filter(|(_, d)| d.mesh.index_count > 0)
+                .filter(|(_, d)| d.visible && d.mesh.index_count > 0)
             {
                 pass.set_bind_group(1, &self.model_bg, &[(i as u64 * MODEL_STRIDE) as u32]);
                 pass.set_vertex_buffer(0, d.mesh.vertex_buffer.slice(..));
@@ -1407,6 +1451,26 @@ impl SceneRenderer {
             pass.set_pipeline(&self.sky_pipeline);
             pass.set_bind_group(0, &self.scene_bg, &[]);
             pass.draw(0..3, 0..1);
+        }
+        if n_alpha + n_add > 0 {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("soft particles"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.scene_color,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.scene_bg, &[]);
+            pass.set_bind_group(1, &self.targets.particle_depth, &[]);
             if n_alpha > 0 {
                 pass.set_pipeline(&self.particle_alpha_pipeline);
                 pass.set_vertex_buffer(0, self.particle_buf.slice(n_add * stride..));

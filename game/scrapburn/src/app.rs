@@ -29,7 +29,7 @@ use scrapburn::haptics::{self, Kind};
 use scrapburn::hud::{self, CircuitHud, HudInfo, RaceHud};
 use scrapburn::materials::{find_assets_dir, load_layers, shading};
 use scrapburn::menu::{FpsDisplay, MenuAction, MenuState, Screen, Settings, Tab};
-use scrapburn::menu_draw::{self, Extra, MenuHits, MenuView, PauseInfo, ResultsInfo};
+use scrapburn::menu_draw::{self, Extra, MenuHits, MenuView, PauseInfo, ResultsInfo, TrialInfo};
 use scrapburn::netplay::{
     self, ClientNote, ClientView, HostNote, Lobby, NetClient, NetHost, RaceSetup, Snapshot,
 };
@@ -285,6 +285,47 @@ fn fx_burst(
     }
 }
 
+/// The halo follows the road bank. Above it, seven gold comets open into a crown.
+fn holy_blast(fx: &mut ParticleSystem, pos: Vec3, up: Vec3) {
+    let tangent = up.any_orthonormal_vector();
+    let across = up.cross(tangent);
+    let radial = |angle: f32| tangent * angle.cos() + across * angle.sin();
+    for i in 0..72 {
+        let dir = radial(std::f32::consts::TAU * i as f32 / 72.);
+        fx.spawn(Particle {
+            pos: pos + dir * 0.6,
+            vel: dir * 24. + up * 1.5,
+            age: 0.,
+            life: 0.5,
+            size: (0.95, 0.3),
+            color: ([4., 2.2, 0.3, 0.9], [2., 0.45, 0.05, 0.]),
+            gravity: 0.,
+            drag: 0.,
+            blend: Blend::Additive,
+        });
+    }
+    for i in 0..7 {
+        let dir = radial(std::f32::consts::TAU * i as f32 / 7.) * 11. + up * 19.;
+        for tail in 0..9 {
+            let t = tail as f32 / 8.;
+            fx.spawn(Particle {
+                pos,
+                vel: dir * (0.4 + 0.6 * t),
+                age: 0.,
+                life: 0.6 + 0.45 * t,
+                size: (0.24 + 0.26 * t, 0.10),
+                color: (
+                    [4. + 2. * t, 1.6 + 2.8 * t, 0.25 + 2. * t, 1.],
+                    [3., 0.9, 0.12, 0.],
+                ),
+                gravity: 12.,
+                drag: 0.45,
+                blend: Blend::Additive,
+            });
+        }
+    }
+}
+
 /// GPU meshes for items and weapons.
 struct FxMeshes {
     shell: GpuMesh,
@@ -366,6 +407,8 @@ struct Game {
     stats: FrameStats,
     last_frame: Instant,
     minimized: bool,
+    #[cfg(target_os = "linux")]
+    idle: crate::idle::IdleInhibitor,
     bench: Option<Bench>,
     screenshot: Option<std::path::PathBuf>,
     steer: SteerRamp,
@@ -516,6 +559,7 @@ impl Game {
                         specular: kind.specular,
                         gloss: 24.0,
                         triplanar_scale: 0.2,
+                        surface_layer: None,
                     });
                     prop_meshes.push(Some(mesh));
                 }
@@ -534,6 +578,7 @@ impl Game {
             specular: 0.15,
             gloss: 16.,
             triplanar_scale: 0.25,
+            surface_layer: None,
         });
 
         let trail_layer = layers.len() as u32;
@@ -548,6 +593,7 @@ impl Game {
             specular: 0.27,
             gloss: 32.,
             triplanar_scale: 0.25,
+            surface_layer: None,
         });
         let mut karts = vec![KartGpu::new(
             &ctx.device,
@@ -570,6 +616,7 @@ impl Game {
                         specular: 0.3,
                         gloss: 32.0,
                         triplanar_scale: 0.25,
+                        surface_layer: None,
                     });
                     let mut parts = scrapburn::kart::imported_parts(d, &mesh, tex.as_ref());
                     if design.kind.trail() {
@@ -584,6 +631,20 @@ impl Game {
                         &ctx.device,
                         scrapburn::kart::imported_parts(0, &kart_data, kart_tex.as_ref()),
                     ));
+                }
+            }
+        }
+        if kart_tex.is_some() {
+            match rivet_assets::load_rgba(&assets.join("models/karts/scrapper-surface.png")) {
+                Ok(surface) => {
+                    shading_table[scrapburn::materials::KART_LAYER as usize].surface_layer =
+                        Some(layers.len() as u32);
+                    layers.push(rivet_assets::mip_chain(&rivet_assets::resized(
+                        &surface, size.0, size.1,
+                    )));
+                }
+                Err(e) => {
+                    log::warn!("Scrapper surface map unavailable ({e}); using base-color shading")
                 }
             }
         }
@@ -729,6 +790,8 @@ impl Game {
             stats: FrameStats::new(240),
             last_frame: Instant::now(),
             minimized: false,
+            #[cfg(target_os = "linux")]
+            idle: Default::default(),
             bench: args.bench.map(Bench::new),
             screenshot: args.screenshot.clone(),
             steer: SteerRamp::default(),
@@ -898,7 +961,7 @@ impl Game {
                 !bench,
                 s.prefs.gameplay.laps,
             ),
-            Session::Play(Mode::TimeTrial) => Race::new(track, 1, !bench, u32::MAX),
+            Session::Play(Mode::TimeTrial) => Race::new(track, 1, !bench, s.prefs.gameplay.laps),
             Session::Play(Mode::Elimination) => {
                 Race::new_elimination(track, s.prefs.gameplay.rivals.max(1) + 1, !bench)
             }
@@ -2018,6 +2081,14 @@ impl Game {
                 preview,
             );
         }
+        #[cfg(target_os = "linux")]
+        self.idle.set_active(
+            self.bench.is_none()
+                && !self.minimized
+                && self.window.has_focus()
+                && matches!(self.session, Session::Play(_))
+                && self.menu.screen == Screen::Playing,
+        );
         if !self.minimized {
             self.render(frame_dt as f32, simulate);
         }
@@ -2032,7 +2103,7 @@ impl Game {
         let p = self.focus();
         let r = &self.race.racers[p];
         let lap_t = self.race.time - r.laps.lap_start();
-        if self.race.phase != Phase::Racing {
+        if self.race.phase != Phase::Racing || r.finish.is_some_and(|(_, at)| at < self.race.time) {
             return;
         }
         let passed = r.laps.last_checkpoint();
@@ -2193,30 +2264,45 @@ impl Game {
                     );
                 }
                 CombatEvent::HolyBlast { pos } | CombatEvent::Explode { pos, .. } => {
-                    fx_burst(
-                        &mut self.combat_fx,
-                        &mut rng,
-                        pos,
-                        160,
-                        24.0,
-                        if matches!(c, CombatEvent::HolyBlast { .. }) {
-                            [9., 7., 2., 1.]
-                        } else {
-                            [3.0, 9.0, 3.5, 1.0]
-                        },
-                        1.1,
-                        1.0,
-                    );
-                    fx_burst(
-                        &mut self.combat_fx,
-                        &mut rng,
-                        pos,
-                        90,
-                        14.0,
-                        [9.0, 5.0, 1.5, 1.0],
-                        0.9,
-                        0.8,
-                    );
+                    if matches!(c, CombatEvent::HolyBlast { .. }) {
+                        let up = self
+                            .track
+                            .collision
+                            .raycast(pos + Vec3::Y, Vec3::NEG_Y, 4.)
+                            .map_or(Vec3::Y, |hit| hit.normal);
+                        holy_blast(&mut self.combat_fx, pos, up);
+                        fx_burst(
+                            &mut self.combat_fx,
+                            &mut rng,
+                            pos,
+                            45,
+                            18.,
+                            [5., 2., 0.3, 1.],
+                            0.45,
+                            0.9,
+                        );
+                    } else {
+                        fx_burst(
+                            &mut self.combat_fx,
+                            &mut rng,
+                            pos,
+                            160,
+                            24.,
+                            [3., 9., 3.5, 1.],
+                            1.1,
+                            1.,
+                        );
+                        fx_burst(
+                            &mut self.combat_fx,
+                            &mut rng,
+                            pos,
+                            90,
+                            14.,
+                            [9., 5., 1.5, 1.],
+                            0.9,
+                            0.8,
+                        );
+                    }
                     let near = (1.0 - pos.distance(focus_pos) / 60.0).max(0.0);
                     self.camera.kick(near);
                     if near > 0.0 {
@@ -2475,6 +2561,7 @@ impl Game {
                 mesh: &kart.body,
                 model: *model,
                 joints,
+                visible: true,
                 casts_shadow: true,
                 tint,
             });
@@ -2503,6 +2590,7 @@ impl Game {
                     mesh,
                     model: m,
                     joints: None,
+                    visible: true,
                     casts_shadow: true,
                     tint: [1.0; 3],
                 });
@@ -2519,12 +2607,14 @@ impl Game {
                         mesh: &self.karts[self.race.racers[p].design].ghost,
                         model: Mat4::from_rotation_translation(gr, gp),
                         joints: None,
+                        visible: true,
                         casts_shadow: false,
                         tint: [1.0; 3],
                     });
                 }
             }
             // Scenery: frustum-culled; small props dropped far away; shadows only near the focus.
+            let light_frustum = self.scene.shadow_frustum(fpos);
             let frustum = rivet_render::Frustum::from_view_proj(&(view.proj * view.view));
             if frustum.sphere_visible(self.track.start_lights[1].transform_point3(Vec3::ZERO), 2.) {
                 for (lamp, &model) in self.track.start_lights.iter().enumerate() {
@@ -2537,6 +2627,7 @@ impl Game {
                         mesh: &self.fx_meshes.signal_lens,
                         model,
                         joints: None,
+                        visible: true,
                         casts_shadow: false,
                         tint,
                     });
@@ -2546,8 +2637,15 @@ impl Game {
                 let ore_time = self.race.time as f32;
                 canyon.falling_ore(ore_time, eye, &mut alpha_p);
                 for model in canyon.skips(ore_time) {
-                    if frustum.sphere_visible(model.transform_point3(-Vec3::Y * 2.5), 5.6) {
-                        draws.push(Draw::new(&self.ore_skip, model));
+                    let center = model.transform_point3(-Vec3::Y * 2.5);
+                    let visible = frustum.sphere_visible(center, 5.6);
+                    let casts_shadow = light_frustum.sphere_visible(center, 5.6);
+                    if visible || casts_shadow {
+                        draws.push(Draw {
+                            visible,
+                            casts_shadow,
+                            ..Draw::new(&self.ore_skip, model)
+                        });
                     }
                 }
                 canyon.dust_devil(view.time, eye, &mut alpha_p);
@@ -2557,16 +2655,20 @@ impl Game {
                     continue;
                 };
                 let d = p.pos.distance(fpos);
-                if (p.size < 7.0 && d > 300.0)
-                    || !frustum.sphere_visible(p.pos + Vec3::Y * p.size * 0.4, p.size * 0.7)
-                {
+                let center = p.pos + p.up * p.size * 0.5;
+                let radius = p.size * 0.87;
+                let visible =
+                    (p.size >= 7.0 || d <= 300.0) && frustum.sphere_visible(center, radius);
+                let casts_shadow = light_frustum.sphere_visible(center, radius);
+                if !visible && !casts_shadow {
                     continue;
                 }
                 draws.push(Draw {
                     mesh,
                     model: p.model(),
                     joints: None,
-                    casts_shadow: d < 110.0 + p.size,
+                    visible,
+                    casts_shadow,
                     tint: [1.0; 3],
                 });
             }
@@ -2587,6 +2689,7 @@ impl Game {
                     mesh: &self.fx_meshes.core,
                     model: at * spin,
                     joints: None,
+                    visible: true,
                     casts_shadow: false,
                     tint: [1.0; 3],
                 });
@@ -2594,13 +2697,20 @@ impl Game {
                     mesh: &self.fx_meshes.shell,
                     model: at * Mat4::from_rotation_y(-self.attract_t),
                     joints: None,
+                    visible: true,
                     casts_shadow: true,
                     tint: [1.0; 3],
                 });
             }
             for g in &self.race.combat.grenades {
                 // One golden flash per count. The cross turns so it reads from either lane.
-                let flash = g.fuse.fract().powi(4);
+                let frequency = if g.fuse < 1. { 3. } else { 1. };
+                let flash = (g.fuse * frequency).fract().powi(3);
+                additive.push(ParticleInstance {
+                    pos: (g.pos + Vec3::Y * 0.55).to_array(),
+                    size: 1.0 + 2.8 * flash,
+                    color: [5.0, 2.8, 0.45, 0.2 + 0.8 * flash],
+                });
                 draws.push(Draw {
                     mesh: &self.fx_meshes.grenade,
                     model: Mat4::from_scale_rotation_translation(
@@ -2609,6 +2719,7 @@ impl Game {
                         g.pos,
                     ),
                     joints: None,
+                    visible: true,
                     casts_shadow: true,
                     tint: [1. + flash, 0.90 + flash, 0.70 + flash],
                 });
@@ -2628,6 +2739,7 @@ impl Game {
                     mesh,
                     model: Mat4::from_rotation_translation(rotation, n.pos),
                     joints: None,
+                    visible: true,
                     casts_shadow: false,
                     tint: [1.; 3],
                 });
@@ -2647,6 +2759,7 @@ impl Game {
                             w[0] + d * 0.5,
                         ),
                         joints: None,
+                        visible: true,
                         casts_shadow: false,
                         tint: [1.0; 3],
                     });
@@ -2660,6 +2773,7 @@ impl Game {
                         to,
                     ),
                     joints: None,
+                    visible: true,
                     casts_shadow: true,
                     tint: [1.0; 3],
                 });
@@ -2674,6 +2788,7 @@ impl Game {
                         orb.pos,
                     ),
                     joints: None,
+                    visible: true,
                     casts_shadow: false,
                     tint: [1.0; 3],
                 });
@@ -2685,6 +2800,7 @@ impl Game {
                         orb.pos,
                     ),
                     joints: None,
+                    visible: true,
                     casts_shadow: false,
                     tint: [1.0; 3],
                 });
@@ -2746,6 +2862,12 @@ impl Game {
                 alpha_p.extend_from_slice(b);
             }
         }
+        let camera_z = view.view.row(2).truncate();
+        alpha_p.sort_by(|a, b| {
+            camera_z
+                .dot(Vec3::from_array(a.pos))
+                .total_cmp(&camera_z.dot(Vec3::from_array(b.pos)))
+        });
         let content = FrameContent {
             draws: &draws,
             additive: &additive,
@@ -2899,27 +3021,36 @@ impl Game {
                 .to_vec(),
                 slots,
             },
+            (_, Screen::Paused | Screen::Results)
+                if self.session == Session::Play(Mode::TimeTrial) =>
+            {
+                let racer = &self.race.racers[focus];
+                Extra::Trial(TrialInfo {
+                    review: self.lap_review,
+                    laps: self.race.laps_to_win,
+                    best: self
+                        .best_ghost
+                        .ghost()
+                        .map(|g| g.lap_time)
+                        .or(racer.best_lap),
+                    track: self.track.name,
+                    finish: racer.finish.map(|(_, t)| t),
+                })
+            }
             (_, Screen::Paused) => {
                 let race = &self.race;
                 let r = &race.racers[focus];
-                let in_race = matches!(self.session, Session::Play(Mode::Race | Mode::Elimination));
                 let standings = race.standings(&self.track);
                 Extra::Pause(PauseInfo {
-                    review: (self.session == Session::Play(Mode::TimeTrial))
-                        .then_some(self.lap_review),
                     position: standings
                         .iter()
                         .position(|&i| i == focus)
                         .map_or(1, |p| p + 1),
                     racers: race.racers.len(),
                     lap: r.laps.laps() + 1,
-                    laps: (in_race && !race.elimination).then_some(race.laps_to_win),
-                    best: self
-                        .best_ghost
-                        .ghost()
-                        .map(|g| g.lap_time)
-                        .filter(|_| !in_race)
-                        .or(r.best_lap),
+                    laps: (race.laps_to_win != u32::MAX && !race.elimination)
+                        .then_some(race.laps_to_win),
+                    best: r.best_lap,
                     track_name: self.track.name,
                     track: TRACKS
                         .iter()
@@ -2999,7 +3130,7 @@ impl Game {
                 &mut self.overlay,
                 w,
                 h,
-                place,
+                (self.session != Session::Play(Mode::TimeTrial)).then_some(place),
                 time,
                 self.settings.prefs.hud.scale,
             );
@@ -3010,7 +3141,7 @@ impl Game {
             let in_race = matches!(self.session, Session::Play(Mode::Race | Mode::Elimination));
             let info = HudInfo {
                 lap: r.laps.laps() + 1,
-                total_laps: (in_race && !race.elimination).then_some(race.laps_to_win),
+                total_laps: (!race.elimination).then_some(race.laps_to_win),
                 lap_time: race.time - r.laps.lap_start(),
                 last: r.last_lap,
                 best: self
@@ -3205,6 +3336,8 @@ impl ApplicationHandler for App {
                 game.scene.resize(&game.ctx.device, game.ctx.size());
             }
             WindowEvent::Focused(false) => {
+                #[cfg(target_os = "linux")]
+                game.idle.set_active(false);
                 game.keys.clear();
                 if game.menu.screen == Screen::Playing && game.bench.is_none() {
                     game.menu.go(Screen::Paused);
@@ -3312,5 +3445,39 @@ impl ApplicationHandler for App {
         game.next_frame = Some(next);
         event_loop.set_control_flow(ControlFlow::WaitUntil(next - limiter::SPIN));
         game.window.request_redraw();
+    }
+}
+
+#[cfg(test)]
+mod time_trial_tests {
+    use super::*;
+
+    #[test]
+    fn trial_finishes_on_the_selected_lap() {
+        let track = scrapburn::track::build_track(&TRACKS[0]);
+        let mut settings = Settings::default();
+        for laps in scrapburn::prefs::LAP_CHOICES {
+            settings.prefs.gameplay.laps = laps;
+            let mut race = Game::make_race(&track, Session::Play(Mode::TimeTrial), &settings, true);
+            assert_eq!(race.racers.len(), 1);
+            assert!(!race.combat_on);
+            for _ in 0..60 * 90 * laps {
+                race.step(&track, Default::default(), TICK_DT as f32);
+                if race.racers[0].finish.is_some() {
+                    break;
+                }
+            }
+            assert!(
+                race.racers[0].finish.is_some(),
+                "{laps}-lap trial never finished"
+            );
+            let last_lap = race.racers[0].last_lap;
+            for _ in 0..60 * 70 {
+                let events = race.step(&track, Default::default(), TICK_DT as f32);
+                assert!(!events.iter().any(|e| matches!(e, RaceEvent::Lap { .. })));
+            }
+            assert_eq!(race.racers[0].last_lap, last_lap);
+            assert_eq!(race.racers[0].laps.laps(), laps);
+        }
     }
 }
