@@ -138,10 +138,19 @@ impl Racer {
         BodyContact::new(&self.params, self.mass)
     }
 
-    fn drive(&mut self, input: DriveInput, track: &Track, racing: bool, dt: f32) {
+    fn drive(&mut self, input: DriveInput, track: &Track, racing: bool, time: f32, dt: f32) {
         self.steering = input.steer;
         self.throttle = Some(input.throttle);
         step_kart(&mut self.state, &self.params, input, track, dt);
+        if racing
+            && self.state.grounded
+            && let Some(canyon) = &track.canyon
+        {
+            let drag = canyon.spill_drag(self.state.position, time);
+            let keep = (1.0 - drag * dt).max(0.0);
+            self.state.velocity.x *= keep;
+            self.state.velocity.z *= keep;
+        }
         if !racing {
             hold_on_grid(self);
         }
@@ -430,7 +439,7 @@ impl Race {
         } else {
             input
         };
-        r.drive(input, track, racing, dt);
+        r.drive(input, track, racing, self.time as f32, dt);
         if racing {
             Self::track_direction(line, r, dt);
         }
@@ -565,7 +574,7 @@ impl Race {
                 Some(player_input)
             };
             if let Some(input) = input {
-                r.drive(input, track, racing, dt);
+                r.drive(input, track, racing, self.time as f32, dt);
             }
 
             if racing {

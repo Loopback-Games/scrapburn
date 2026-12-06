@@ -2538,7 +2538,9 @@ impl Game {
                 }
             }
             if let Some(canyon) = &self.track.canyon {
-                for model in canyon.skips(view.time) {
+                let ore_time = self.race.time as f32;
+                canyon.falling_ore(ore_time, eye, &mut alpha_p);
+                for model in canyon.skips(ore_time) {
                     if frustum.sphere_visible(model.transform_point3(-Vec3::Y * 2.5), 5.6) {
                         draws.push(Draw::new(&self.ore_skip, model));
                     }

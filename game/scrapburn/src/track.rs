@@ -1404,14 +1404,22 @@ pub fn build_track(def: &TrackDef) -> Track {
                     v.reverse();
                 }
                 let uv = v.map(|p| [p.x / road_tex, p.z / road_tex]);
+                let packed = def.id == TrackId::Dustbowl
+                    && side > 0.0
+                    && (canyon::CUT_START..canyon::CUT_END).contains(&(i as f32 / n as f32));
+                let (layer, tint, surface) = if packed {
+                    (Layer::Dirt, [0.71, 0.51, 0.34, 0.0], Surface::Road)
+                } else {
+                    (Layer::Sand, [0.88, 0.73, 0.55, 0.0], Surface::Offroad)
+                };
                 quad(
                     &mut road,
                     v,
                     uv,
-                    [0.88, 0.73, 0.55, 0.0],
-                    material(Layer::Sand as u32, Layer::Sand as u32, 0),
+                    tint,
+                    material(layer as u32, layer as u32, 0),
                 );
-                col.quad(v, Surface::Offroad);
+                col.quad(v, surface);
                 continue;
             }
 
