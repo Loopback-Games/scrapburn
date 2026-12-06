@@ -379,6 +379,7 @@ struct Game {
     best_ghost: BestGhost,
     recorder: GhostRecorder,
     previous_checkpoint: usize,
+    lap_review: hud::LapReview,
     split_notice: Option<(f64, hud::TimeSplit)>,
     /// Wall time for the attract camera.
     attract_t: f32,
@@ -740,6 +741,7 @@ impl Game {
             best_ghost,
             recorder: GhostRecorder::default(),
             previous_checkpoint: 0,
+            lap_review: Default::default(),
             split_notice: None,
             attract_t: 0.0,
             audio,
@@ -942,6 +944,7 @@ impl Game {
         self.fit_race_buffers();
         self.recorder = GhostRecorder::default();
         self.previous_checkpoint = 0;
+        self.lap_review = Default::default();
         self.split_notice = None;
         self.knockout = None;
         self.camera.reset();
@@ -2056,6 +2059,8 @@ impl Game {
             if let Some((sector, elapsed, reference)) = split {
                 let previous = self.split_notice.as_ref().map(|(_, split)| split);
                 let split = hud::TimeSplit::new(sector, elapsed, reference, previous);
+                let lap = r.laps.laps() + u32::from(passed != 0);
+                self.lap_review.record(lap, &split);
                 self.split_notice = Some((self.race.time, split));
             }
         }
@@ -2899,6 +2904,8 @@ impl Game {
                 let in_race = matches!(self.session, Session::Play(Mode::Race | Mode::Elimination));
                 let standings = race.standings(&self.track);
                 Extra::Pause(PauseInfo {
+                    review: (self.session == Session::Play(Mode::TimeTrial))
+                        .then_some(self.lap_review),
                     position: standings
                         .iter()
                         .position(|&i| i == focus)

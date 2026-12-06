@@ -60,8 +60,29 @@ fn width(s: &str, scale: f32) -> f32 {
     rivet_render::label_width(s, scale)
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct LapReview {
+    pub lap: u32,
+    /// Sector duration and change from the matching sector of the reference lap.
+    pub sectors: [Option<(f64, Option<f64>)>; 3],
+}
+
+impl LapReview {
+    pub fn record(&mut self, lap: u32, split: &TimeSplit) {
+        if lap != self.lap {
+            *self = Self {
+                lap,
+                ..Self::default()
+            };
+        }
+        self.sectors[split.sector - 1] = split.sector_time;
+    }
+}
+
 pub struct TimeSplit {
     sector: usize,
+    elapsed: f64,
+    sector_time: Option<(f64, Option<f64>)>,
     delta: Option<f64>,
     headline: String,
     detail: Option<String>,
@@ -81,9 +102,13 @@ impl TimeSplit {
             Some(d) => format!("{d:.2} S BEHIND"),
             None => fmt_time(elapsed),
         };
-        let change = previous
-            .filter(|p| p.sector + 1 == sector)
-            .and_then(|p| Some(delta? - p.delta?));
+        let previous = previous.filter(|p| p.sector + 1 == sector);
+        let change = previous.and_then(|p| Some(delta? - p.delta?));
+        let sector_time = if sector == 1 {
+            Some((elapsed, delta))
+        } else {
+            previous.map(|p| (elapsed - p.elapsed, change))
+        };
         let detail = change.map(|d| {
             if d.abs() < 0.005 {
                 "MATCHED SECTOR".into()
@@ -96,6 +121,8 @@ impl TimeSplit {
         Self {
             sector,
             delta,
+            elapsed,
+            sector_time,
             headline: format!("S{sector}   {headline}"),
             detail,
         }
@@ -1175,6 +1202,28 @@ pub fn draw_fps_counter(o: &mut Overlay, w: f32, h: f32, fps: f32, scale: u8) {
 mod tests {
     use super::*;
     use rivet_physics::VehicleParams;
+
+    #[test]
+    fn pause_review_keeps_the_finished_lap_until_the_next_timing_gate() {
+        let mut review = LapReview::default();
+        let a = TimeSplit::new(1, 10.0, Some(9.5), None);
+        let b = TimeSplit::new(2, 20.25, Some(20.0), Some(&a));
+        let c = TimeSplit::new(3, 30.25, Some(30.0), Some(&b));
+        for split in [&a, &b, &c] {
+            review.record(1, split);
+        }
+        assert_eq!(
+            review.sectors,
+            [
+                Some((10.0, Some(0.5))),
+                Some((10.25, Some(-0.25))),
+                Some((10.0, Some(0.0)))
+            ]
+        );
+        review.record(2, &TimeSplit::new(1, 9.7, None, Some(&c)));
+        assert_eq!(review.lap, 2);
+        assert_eq!(review.sectors, [Some((9.7, None)), None, None]);
+    }
 
     #[test]
     fn next_sector_marker_advances_to_the_finish_then_wraps() {

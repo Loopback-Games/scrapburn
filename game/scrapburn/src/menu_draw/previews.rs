@@ -537,6 +537,55 @@ fn grid(o: &mut Overlay, a: Area, lines: &[String], names: &[String], slots: usi
 
 /// Position, lap, best lap and the route, under the pause menu.
 fn pause(o: &mut Overlay, a: Area, p: &PauseInfo, route: &[Vec3]) {
+    if let Some(review) = p.review {
+        frame_label(o, a, "Time trial");
+        glass_panel(o, a, (0.0, 24.0, 570.0, 306.0));
+        text(
+            o,
+            a,
+            30.0,
+            65.0,
+            23.0,
+            Style::Display,
+            &format!("Lap {} splits", review.lap.max(1)),
+        );
+        for (x, title) in [(30.0, "Sector"), (145.0, "Time"), (330.0, "Vs ghost")] {
+            text(o, a, x, 103.0, 13.0, Style::Accent, title);
+        }
+        for (index, entry) in review.sectors.iter().enumerate() {
+            let y = 143.0 + 44.0 * index as f32;
+            text(
+                o,
+                a,
+                30.0,
+                y,
+                22.0,
+                Style::Display,
+                &format!("S{}", index + 1),
+            );
+            let time = entry.map_or_else(|| "--".into(), |(t, _)| fmt_time(t));
+            text(o, a, 145.0, y, 22.0, Style::Display, &time);
+            let diff = match entry.and_then(|(_, delta)| delta) {
+                Some(d) if d.abs() < 0.005 => "Even".into(),
+                Some(d) if d < 0.0 => format!("{:.2} s faster", -d),
+                Some(d) => format!("{d:.2} s slower"),
+                None => "--".into(),
+            };
+            text(o, a, 330.0, y, 18.0, Style::Caption, &diff);
+        }
+        let best = p.best.map_or_else(|| "--".into(), fmt_time);
+        text(
+            o,
+            a,
+            30.0,
+            288.0,
+            16.0,
+            Style::Accent,
+            &format!("Best lap   {best}"),
+        );
+        text(o, a, 30.0, 312.0, 13.0, Style::Caption, p.track_name);
+        return;
+    }
     frame_label(o, a, "Race status");
     glass_panel(o, a, (0.0, 24.0, 570.0, 306.0));
     text(o, a, 30.0, 60.0, 13.0, Style::Accent, "Position");
