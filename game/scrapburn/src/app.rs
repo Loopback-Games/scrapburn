@@ -379,7 +379,7 @@ struct Game {
     best_ghost: BestGhost,
     recorder: GhostRecorder,
     previous_checkpoint: usize,
-    split_notice: Option<(f64, String)>,
+    split_notice: Option<(f64, hud::TimeSplit)>,
     /// Wall time for the attract camera.
     attract_t: f32,
     audio: Option<rivet_audio::Audio>,
@@ -2023,9 +2023,10 @@ impl Game {
 
     /// Ghost recording and saving in time trial.
     fn after_step(&mut self, events: &[RaceEvent]) {
-        let (Session::Play(Mode::TimeTrial), Some(p)) = (self.session, self.race.player) else {
+        let Session::Play(Mode::TimeTrial) = self.session else {
             return;
         };
+        let p = self.focus();
         let r = &self.race.racers[p];
         let lap_t = (self.race.time - r.laps.lap_start()) as f32;
         if self.race.phase != Phase::Racing {
@@ -2053,13 +2054,9 @@ impl Game {
                 })
             };
             if let Some((sector, elapsed, reference)) = split {
-                let label = match reference {
-                    Some(t) if (elapsed - t).abs() < 0.005 => "EVEN".to_owned(),
-                    Some(t) if elapsed < t => format!("{:.2} S AHEAD", t - elapsed),
-                    Some(t) => format!("{:.2} S BEHIND", elapsed - t),
-                    None => hud::fmt_time(elapsed),
-                };
-                self.split_notice = Some((self.race.time, format!("S{sector}   {label}")));
+                let previous = self.split_notice.as_ref().map(|(_, split)| split);
+                let split = hud::TimeSplit::new(sector, elapsed, reference, previous);
+                self.split_notice = Some((self.race.time, split));
             }
         }
         for e in events {
@@ -2068,6 +2065,7 @@ impl Game {
             {
                 let lap = self.recorder.finish(time);
                 if self.best_ghost.offer(lap)
+                    && self.bench.is_none()
                     && let (Some(path), Some(g)) = (&self.ghost_file, self.best_ghost.ghost())
                 {
                     match scrapburn::ghost::save(path, g) {
@@ -2507,7 +2505,8 @@ impl Game {
         let mut additive: Vec<ParticleInstance> = Vec::new();
         let mut alpha_p: Vec<ParticleInstance> = Vec::new();
         if !garage {
-            if let (Session::Play(Mode::TimeTrial), Some(p)) = (self.session, self.race.player) {
+            if self.session == Session::Play(Mode::TimeTrial) {
+                let p = self.focus();
                 let lap_t = (self.race.time - self.race.racers[p].laps.lap_start()) as f32;
                 if let Some((gp, gr)) = self.best_ghost.ghost().and_then(|g| g.sample(lap_t)) {
                     draws.push(Draw {
@@ -3016,7 +3015,7 @@ impl Game {
                     .split_notice
                     .as_ref()
                     .filter(|(at, _)| race.time - at < 3.0)
-                    .map(|(_, text)| text.as_str()),
+                    .map(|(_, split)| split),
                 ghost: !in_race && self.best_ghost.ghost().is_some(),
             };
             let hud_prefs = self.settings.prefs.hud;

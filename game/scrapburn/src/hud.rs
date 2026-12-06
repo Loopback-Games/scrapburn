@@ -60,8 +60,50 @@ fn width(s: &str, scale: f32) -> f32 {
     rivet_render::label_width(s, scale)
 }
 
+pub struct TimeSplit {
+    sector: usize,
+    delta: Option<f64>,
+    headline: String,
+    detail: Option<String>,
+}
+
+impl TimeSplit {
+    pub fn new(
+        sector: usize,
+        elapsed: f64,
+        reference: Option<f64>,
+        previous: Option<&Self>,
+    ) -> Self {
+        let delta = reference.map(|t| elapsed - t);
+        let headline = match delta {
+            Some(d) if d.abs() < 0.005 => "EVEN".to_owned(),
+            Some(d) if d < 0.0 => format!("{:.2} S AHEAD", -d),
+            Some(d) => format!("{d:.2} S BEHIND"),
+            None => fmt_time(elapsed),
+        };
+        let change = previous
+            .filter(|p| p.sector + 1 == sector)
+            .and_then(|p| Some(delta? - p.delta?));
+        let detail = change.map(|d| {
+            if d.abs() < 0.005 {
+                "MATCHED SECTOR".into()
+            } else if d < 0.0 {
+                format!("GAINED {:.2} S THIS SECTOR", -d)
+            } else {
+                format!("LOST {d:.2} S THIS SECTOR")
+            }
+        });
+        Self {
+            sector,
+            delta,
+            headline: format!("S{sector}   {headline}"),
+            detail,
+        }
+    }
+}
+
 pub struct HudInfo<'a> {
-    pub split: Option<&'a str>,
+    pub split: Option<&'a TimeSplit>,
     pub lap: u32,
     /// Shown as "LAP n/total" in a race.
     pub total_laps: Option<u32>,
@@ -131,15 +173,44 @@ pub fn draw(
 
     if let Some(split) = info.split {
         let scale = 2.2 * ui;
-        let x = (w - width(split, scale)) * 0.5;
+        let detail_scale = 1.5 * ui;
+        let headline_w = width(&split.headline, scale);
+        let detail_w = split
+            .detail
+            .as_ref()
+            .map_or(0.0, |s| width(s, detail_scale));
+        let panel_w = headline_w.max(detail_w) + 18.0 * ui;
+        let panel_h = if split.detail.is_some() { 44.0 } else { 26.0 };
         o.rect(
-            x - 8.0 * ui,
+            (w - panel_w) * 0.5,
             128.0 * ui,
-            width(split, scale) + 16.0 * ui,
-            26.0 * ui,
+            panel_w,
+            panel_h * ui,
             PANEL,
         );
-        text(o, x, 132.0 * ui, scale, WHITE, split);
+        let color = match split.delta {
+            Some(d) if d <= -0.005 => [0.54, 1.0, 0.72, 1.0],
+            Some(d) if d >= 0.005 => ACCENT,
+            _ => WHITE,
+        };
+        text(
+            o,
+            (w - headline_w) * 0.5,
+            132.0 * ui,
+            scale,
+            color,
+            &split.headline,
+        );
+        if let Some(detail) = &split.detail {
+            text(
+                o,
+                (w - detail_w) * 0.5,
+                155.0 * ui,
+                detail_scale,
+                WHITE,
+                detail,
+            );
+        }
     }
 
     // Speed, bottom right: big number plus a segmented bar.
@@ -1062,6 +1133,22 @@ pub fn draw_fps_counter(o: &mut Overlay, w: f32, h: f32, fps: f32, scale: u8) {
 mod tests {
     use super::*;
     use rivet_physics::VehicleParams;
+
+    #[test]
+    fn sector_gain_can_close_a_deficit_without_taking_the_lead() {
+        let first = TimeSplit::new(1, 21.0, Some(20.0), None);
+        let second = TimeSplit::new(2, 40.25, Some(40.0), Some(&first));
+        assert_eq!(second.headline, "S2   0.25 S BEHIND");
+        assert_eq!(second.detail.as_deref(), Some("GAINED 0.75 S THIS SECTOR"));
+        let finish = TimeSplit::new(3, 62.0, Some(60.0), Some(&second));
+        assert_eq!(finish.detail.as_deref(), Some("LOST 1.75 S THIS SECTOR"));
+        assert!(
+            TimeSplit::new(1, 19.0, Some(20.0), Some(&finish))
+                .detail
+                .is_none()
+        );
+        assert!(TimeSplit::new(2, 39.0, None, Some(&first)).detail.is_none());
+    }
 
     #[test]
     fn ui_scale_applies_percent_and_clamps() {
