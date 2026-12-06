@@ -285,6 +285,47 @@ fn fx_burst(
     }
 }
 
+/// The halo follows the road bank. Above it, seven gold comets open into a crown.
+fn holy_blast(fx: &mut ParticleSystem, pos: Vec3, up: Vec3) {
+    let tangent = up.any_orthonormal_vector();
+    let across = up.cross(tangent);
+    let radial = |angle: f32| tangent * angle.cos() + across * angle.sin();
+    for i in 0..72 {
+        let dir = radial(std::f32::consts::TAU * i as f32 / 72.);
+        fx.spawn(Particle {
+            pos: pos + dir * 0.6,
+            vel: dir * 24. + up * 1.5,
+            age: 0.,
+            life: 0.5,
+            size: (0.95, 0.3),
+            color: ([4., 2.2, 0.3, 0.9], [2., 0.45, 0.05, 0.]),
+            gravity: 0.,
+            drag: 0.,
+            blend: Blend::Additive,
+        });
+    }
+    for i in 0..7 {
+        let dir = radial(std::f32::consts::TAU * i as f32 / 7.) * 11. + up * 19.;
+        for tail in 0..9 {
+            let t = tail as f32 / 8.;
+            fx.spawn(Particle {
+                pos,
+                vel: dir * (0.4 + 0.6 * t),
+                age: 0.,
+                life: 0.6 + 0.45 * t,
+                size: (0.24 + 0.26 * t, 0.10),
+                color: (
+                    [4. + 2. * t, 1.6 + 2.8 * t, 0.25 + 2. * t, 1.],
+                    [3., 0.9, 0.12, 0.],
+                ),
+                gravity: 12.,
+                drag: 0.45,
+                blend: Blend::Additive,
+            });
+        }
+    }
+}
+
 /// GPU meshes for items and weapons.
 struct FxMeshes {
     shell: GpuMesh,
@@ -2223,30 +2264,45 @@ impl Game {
                     );
                 }
                 CombatEvent::HolyBlast { pos } | CombatEvent::Explode { pos, .. } => {
-                    fx_burst(
-                        &mut self.combat_fx,
-                        &mut rng,
-                        pos,
-                        160,
-                        24.0,
-                        if matches!(c, CombatEvent::HolyBlast { .. }) {
-                            [9., 7., 2., 1.]
-                        } else {
-                            [3.0, 9.0, 3.5, 1.0]
-                        },
-                        1.1,
-                        1.0,
-                    );
-                    fx_burst(
-                        &mut self.combat_fx,
-                        &mut rng,
-                        pos,
-                        90,
-                        14.0,
-                        [9.0, 5.0, 1.5, 1.0],
-                        0.9,
-                        0.8,
-                    );
+                    if matches!(c, CombatEvent::HolyBlast { .. }) {
+                        let up = self
+                            .track
+                            .collision
+                            .raycast(pos + Vec3::Y, Vec3::NEG_Y, 4.)
+                            .map_or(Vec3::Y, |hit| hit.normal);
+                        holy_blast(&mut self.combat_fx, pos, up);
+                        fx_burst(
+                            &mut self.combat_fx,
+                            &mut rng,
+                            pos,
+                            45,
+                            18.,
+                            [5., 2., 0.3, 1.],
+                            0.45,
+                            0.9,
+                        );
+                    } else {
+                        fx_burst(
+                            &mut self.combat_fx,
+                            &mut rng,
+                            pos,
+                            160,
+                            24.,
+                            [3., 9., 3.5, 1.],
+                            1.1,
+                            1.,
+                        );
+                        fx_burst(
+                            &mut self.combat_fx,
+                            &mut rng,
+                            pos,
+                            90,
+                            14.,
+                            [9., 5., 1.5, 1.],
+                            0.9,
+                            0.8,
+                        );
+                    }
                     let near = (1.0 - pos.distance(focus_pos) / 60.0).max(0.0);
                     self.camera.kick(near);
                     if near > 0.0 {
@@ -2648,7 +2704,13 @@ impl Game {
             }
             for g in &self.race.combat.grenades {
                 // One golden flash per count. The cross turns so it reads from either lane.
-                let flash = g.fuse.fract().powi(4);
+                let frequency = if g.fuse < 1. { 3. } else { 1. };
+                let flash = (g.fuse * frequency).fract().powi(3);
+                additive.push(ParticleInstance {
+                    pos: (g.pos + Vec3::Y * 0.55).to_array(),
+                    size: 1.0 + 2.8 * flash,
+                    color: [5.0, 2.8, 0.45, 0.2 + 0.8 * flash],
+                });
                 draws.push(Draw {
                     mesh: &self.fx_meshes.grenade,
                     model: Mat4::from_scale_rotation_translation(
