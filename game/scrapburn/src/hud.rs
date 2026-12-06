@@ -133,20 +133,15 @@ pub fn draw(
     let time = fmt_time(info.lap_time);
     let ts = 4.2 * ui;
     let tw = width(&time, ts);
-    o.rect(
-        w * 0.5 - tw * 0.5 - 18.0 * ui,
-        14.0 * ui,
-        tw + 36.0 * ui,
-        112.0 * ui,
-        PANEL,
+    let sub = format!(
+        "LAST {}   BEST {}{}",
+        info.last.map_or_else(|| "--".into(), fmt_time),
+        info.best.map_or_else(|| "--".into(), fmt_time),
+        if info.ghost { "   GHOST ON" } else { "" }
     );
-    o.rect(
-        w * 0.5 - tw * 0.5 - 18.0 * ui,
-        14.0 * ui,
-        tw + 36.0 * ui,
-        3.0 * ui,
-        ACCENT,
-    );
+    let panel_w = tw.max(width(&lap, 2.5 * ui)).max(width(&sub, 1.5 * ui)) + 36.0 * ui;
+    o.rect((w - panel_w) * 0.5, 14.0 * ui, panel_w, 112.0 * ui, PANEL);
+    o.rect((w - panel_w) * 0.5, 14.0 * ui, panel_w, 3.0 * ui, ACCENT);
     text(
         o,
         w * 0.5 - width(&lap, 2.5 * ui) * 0.5,
@@ -156,12 +151,6 @@ pub fn draw(
         &lap,
     );
     text(o, w * 0.5 - tw * 0.5, 46.0 * ui, ts, WHITE, &time);
-    let sub = format!(
-        "LAST {}   BEST {}{}",
-        info.last.map_or_else(|| "--".into(), fmt_time),
-        info.best.map_or_else(|| "--".into(), fmt_time),
-        if info.ghost { "   GHOST ON" } else { "" }
-    );
     text(
         o,
         w * 0.5 - width(&sub, 1.5 * ui) * 0.5,
