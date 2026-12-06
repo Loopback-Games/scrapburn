@@ -8,7 +8,7 @@ use rivet_render::{Face, Overlay};
 use winit::keyboard::KeyCode;
 
 use super::{
-    Extra, MenuView, PauseInfo, ResultsInfo, line, outline, polyline, px, ring, tracked,
+    Extra, MenuView, PauseInfo, ResultsInfo, TrialInfo, line, outline, polyline, px, ring, tracked,
     tracked_width, wrap,
 };
 use crate::bindings::{BindRow, PadBind};
@@ -209,16 +209,12 @@ pub fn draw(o: &mut Overlay, w: f32, h: f32, s: f32, v: &MenuView) {
                 grid(o, a, lines, names, *slots);
             }
         }
-        Screen::Paused => {
-            if let Extra::Pause(p) = &v.extra {
-                pause(o, a, p, v.routes.get(p.track).map_or(&[], Vec::as_slice));
-            }
-        }
-        Screen::Results => {
-            if let Extra::Results(r) = &v.extra {
-                results(o, a, r);
-            }
-        }
+        Screen::Paused | Screen::Results => match &v.extra {
+            Extra::Trial(trial) => trial_splits(o, a, trial),
+            Extra::Pause(p) => pause(o, a, p, v.routes.get(p.track).map_or(&[], Vec::as_slice)),
+            Extra::Results(r) => results(o, a, r),
+            _ => {}
+        },
         Screen::Settings(Tab::Graphics) => graphics(o, a, v),
         Screen::Settings(Tab::Audio) => audio(o, a, v),
         Screen::Settings(Tab::Controls) => controls(o, a, v, selected),
@@ -535,57 +531,68 @@ fn grid(o: &mut Overlay, a: Area, lines: &[String], names: &[String], slots: usi
     }
 }
 
-/// Position, lap, best lap and the route, under the pause menu.
-fn pause(o: &mut Overlay, a: Area, p: &PauseInfo, route: &[Vec3]) {
-    if let Some(review) = p.review {
-        frame_label(o, a, "Time trial");
-        glass_panel(o, a, (0.0, 24.0, 570.0, 306.0));
+fn trial_splits(o: &mut Overlay, a: Area, p: &TrialInfo) {
+    frame_label(o, a, "Time trial");
+    glass_panel(o, a, (0.0, 24.0, 570.0, 306.0));
+    text(
+        o,
+        a,
+        30.0,
+        65.0,
+        23.0,
+        Style::Display,
+        &format!("Lap {} of {}", p.review.lap.max(1), p.laps),
+    );
+    for (x, title) in [(30.0, "Sector"), (145.0, "Time"), (330.0, "Vs ghost")] {
+        text(o, a, x, 103.0, 13.0, Style::Accent, title);
+    }
+    for (index, entry) in p.review.sectors.iter().enumerate() {
+        let y = 143.0 + 44.0 * index as f32;
         text(
             o,
             a,
             30.0,
-            65.0,
-            23.0,
+            y,
+            22.0,
             Style::Display,
-            &format!("Lap {} splits", review.lap.max(1)),
+            &format!("S{}", index + 1),
         );
-        for (x, title) in [(30.0, "Sector"), (145.0, "Time"), (330.0, "Vs ghost")] {
-            text(o, a, x, 103.0, 13.0, Style::Accent, title);
-        }
-        for (index, entry) in review.sectors.iter().enumerate() {
-            let y = 143.0 + 44.0 * index as f32;
-            text(
-                o,
-                a,
-                30.0,
-                y,
-                22.0,
-                Style::Display,
-                &format!("S{}", index + 1),
-            );
-            let time = entry.map_or_else(|| "--".into(), |(t, _)| fmt_time(t));
-            text(o, a, 145.0, y, 22.0, Style::Display, &time);
-            let diff = match entry.and_then(|(_, delta)| delta) {
-                Some(d) if d.abs() < 0.005 => "Even".into(),
-                Some(d) if d < 0.0 => format!("{:.2} s faster", -d),
-                Some(d) => format!("{d:.2} s slower"),
-                None => "--".into(),
-            };
-            text(o, a, 330.0, y, 18.0, Style::Caption, &diff);
-        }
-        let best = p.best.map_or_else(|| "--".into(), fmt_time);
+        let time = entry.map_or_else(|| "--".into(), |(t, _)| fmt_time(t));
+        text(o, a, 145.0, y, 22.0, Style::Display, &time);
+        let diff = match entry.and_then(|(_, delta)| delta) {
+            Some(d) if d.abs() < 0.005 => "Even".into(),
+            Some(d) if d < 0.0 => format!("{:.2} s faster", -d),
+            Some(d) => format!("{d:.2} s slower"),
+            None => "--".into(),
+        };
+        text(o, a, 330.0, y, 18.0, Style::Caption, &diff);
+    }
+    let best = p.best.map_or_else(|| "--".into(), fmt_time);
+    text(
+        o,
+        a,
+        30.0,
+        288.0,
+        16.0,
+        Style::Accent,
+        &format!("Personal best   {best}"),
+    );
+    text(o, a, 30.0, 312.0, 13.0, Style::Caption, p.track);
+    if let Some(t) = p.finish {
         text(
             o,
             a,
-            30.0,
+            330.0,
             288.0,
             16.0,
             Style::Accent,
-            &format!("Best lap   {best}"),
+            &format!("Total   {}", fmt_time(t)),
         );
-        text(o, a, 30.0, 312.0, 13.0, Style::Caption, p.track_name);
-        return;
     }
+}
+
+/// Position, lap, best lap and the route, under the pause menu.
+fn pause(o: &mut Overlay, a: Area, p: &PauseInfo, route: &[Vec3]) {
     frame_label(o, a, "Race status");
     glass_panel(o, a, (0.0, 24.0, 570.0, 306.0));
     text(o, a, 30.0, 60.0, 13.0, Style::Accent, "Position");

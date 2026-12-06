@@ -29,7 +29,7 @@ use scrapburn::haptics::{self, Kind};
 use scrapburn::hud::{self, CircuitHud, HudInfo, RaceHud};
 use scrapburn::materials::{find_assets_dir, load_layers, shading};
 use scrapburn::menu::{FpsDisplay, MenuAction, MenuState, Screen, Settings, Tab};
-use scrapburn::menu_draw::{self, Extra, MenuHits, MenuView, PauseInfo, ResultsInfo};
+use scrapburn::menu_draw::{self, Extra, MenuHits, MenuView, PauseInfo, ResultsInfo, TrialInfo};
 use scrapburn::netplay::{
     self, ClientNote, ClientView, HostNote, Lobby, NetClient, NetHost, RaceSetup, Snapshot,
 };
@@ -916,7 +916,7 @@ impl Game {
                 !bench,
                 s.prefs.gameplay.laps,
             ),
-            Session::Play(Mode::TimeTrial) => Race::new(track, 1, !bench, u32::MAX),
+            Session::Play(Mode::TimeTrial) => Race::new(track, 1, !bench, s.prefs.gameplay.laps),
             Session::Play(Mode::Elimination) => {
                 Race::new_elimination(track, s.prefs.gameplay.rivals.max(1) + 1, !bench)
             }
@@ -2050,7 +2050,7 @@ impl Game {
         let p = self.focus();
         let r = &self.race.racers[p];
         let lap_t = self.race.time - r.laps.lap_start();
-        if self.race.phase != Phase::Racing {
+        if self.race.phase != Phase::Racing || r.finish.is_some_and(|(_, at)| at < self.race.time) {
             return;
         }
         let passed = r.laps.last_checkpoint();
@@ -2947,27 +2947,36 @@ impl Game {
                 .to_vec(),
                 slots,
             },
+            (_, Screen::Paused | Screen::Results)
+                if self.session == Session::Play(Mode::TimeTrial) =>
+            {
+                let racer = &self.race.racers[focus];
+                Extra::Trial(TrialInfo {
+                    review: self.lap_review,
+                    laps: self.race.laps_to_win,
+                    best: self
+                        .best_ghost
+                        .ghost()
+                        .map(|g| g.lap_time)
+                        .or(racer.best_lap),
+                    track: self.track.name,
+                    finish: racer.finish.map(|(_, t)| t),
+                })
+            }
             (_, Screen::Paused) => {
                 let race = &self.race;
                 let r = &race.racers[focus];
-                let in_race = matches!(self.session, Session::Play(Mode::Race | Mode::Elimination));
                 let standings = race.standings(&self.track);
                 Extra::Pause(PauseInfo {
-                    review: (self.session == Session::Play(Mode::TimeTrial))
-                        .then_some(self.lap_review),
                     position: standings
                         .iter()
                         .position(|&i| i == focus)
                         .map_or(1, |p| p + 1),
                     racers: race.racers.len(),
                     lap: r.laps.laps() + 1,
-                    laps: (in_race && !race.elimination).then_some(race.laps_to_win),
-                    best: self
-                        .best_ghost
-                        .ghost()
-                        .map(|g| g.lap_time)
-                        .filter(|_| !in_race)
-                        .or(r.best_lap),
+                    laps: (race.laps_to_win != u32::MAX && !race.elimination)
+                        .then_some(race.laps_to_win),
+                    best: r.best_lap,
                     track_name: self.track.name,
                     track: TRACKS
                         .iter()
@@ -3047,7 +3056,7 @@ impl Game {
                 &mut self.overlay,
                 w,
                 h,
-                place,
+                (self.session != Session::Play(Mode::TimeTrial)).then_some(place),
                 time,
                 self.settings.prefs.hud.scale,
             );
@@ -3058,7 +3067,7 @@ impl Game {
             let in_race = matches!(self.session, Session::Play(Mode::Race | Mode::Elimination));
             let info = HudInfo {
                 lap: r.laps.laps() + 1,
-                total_laps: (in_race && !race.elimination).then_some(race.laps_to_win),
+                total_laps: (!race.elimination).then_some(race.laps_to_win),
                 lap_time: race.time - r.laps.lap_start(),
                 last: r.last_lap,
                 best: self
@@ -3360,5 +3369,39 @@ impl ApplicationHandler for App {
         game.next_frame = Some(next);
         event_loop.set_control_flow(ControlFlow::WaitUntil(next - limiter::SPIN));
         game.window.request_redraw();
+    }
+}
+
+#[cfg(test)]
+mod time_trial_tests {
+    use super::*;
+
+    #[test]
+    fn trial_finishes_on_the_selected_lap() {
+        let track = scrapburn::track::build_track(&TRACKS[0]);
+        let mut settings = Settings::default();
+        for laps in scrapburn::prefs::LAP_CHOICES {
+            settings.prefs.gameplay.laps = laps;
+            let mut race = Game::make_race(&track, Session::Play(Mode::TimeTrial), &settings, true);
+            assert_eq!(race.racers.len(), 1);
+            assert!(!race.combat_on);
+            for _ in 0..60 * 90 * laps {
+                race.step(&track, Default::default(), TICK_DT as f32);
+                if race.racers[0].finish.is_some() {
+                    break;
+                }
+            }
+            assert!(
+                race.racers[0].finish.is_some(),
+                "{laps}-lap trial never finished"
+            );
+            let last_lap = race.racers[0].last_lap;
+            for _ in 0..60 * 70 {
+                let events = race.step(&track, Default::default(), TICK_DT as f32);
+                assert!(!events.iter().any(|e| matches!(e, RaceEvent::Lap { .. })));
+            }
+            assert_eq!(race.racers[0].last_lap, last_lap);
+            assert_eq!(race.racers[0].laps.laps(), laps);
+        }
     }
 }

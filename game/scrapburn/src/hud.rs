@@ -41,8 +41,13 @@ pub fn drift_progress(charge: f32, tiers: &[BoostTier]) -> (usize, f32) {
 }
 
 pub fn fmt_time(t: f64) -> String {
-    let m = (t / 60.0).floor();
-    format!("{}:{:06.3}", m as u32, t - m * 60.0)
+    let millis = (t * 1000.0).round() as u64;
+    format!(
+        "{}:{:02}.{:03}",
+        millis / 60_000,
+        millis / 1000 % 60,
+        millis % 1000
+    )
 }
 
 const SHADOW: [f32; 4] = [0.0, 0.0, 0.0, 0.55];
@@ -568,14 +573,19 @@ pub fn draw_race(o: &mut Overlay, w: f32, h: f32, race: &RaceHud, opts: &HudPref
 }
 
 /// Checkered finish ribbon for the cool-down before the standings open.
-pub fn draw_finish(o: &mut Overlay, w: f32, h: f32, place: u32, time: f64, scale: u8) {
+pub fn draw_finish(o: &mut Overlay, w: f32, h: f32, place: Option<u32>, time: f64, scale: u8) {
     use rivet_render::{Face, label_width_face};
 
     let ui = ui_scale(h, scale).min(w / 600.);
     let cx = w * 0.5;
     let cy = h * 0.32;
-    let headline = if place == 1 { "YOU WIN!" } else { "FINISH!" };
-    let detail = format!("{} PLACE    {}", ordinal(place as usize), fmt_time(time));
+    let (headline, detail) = match place {
+        Some(rank) => (
+            if rank == 1 { "YOU WIN!" } else { "FINISH!" },
+            format!("{} PLACE    {}", ordinal(rank as usize), fmt_time(time)),
+        ),
+        None => ("TRIAL COMPLETE", format!("TOTAL    {}", fmt_time(time))),
+    };
     let half = 230. * ui;
     o.rect(
         cx - half,
@@ -1358,6 +1368,8 @@ mod tests {
     #[test]
     fn time_format() {
         assert_eq!(fmt_time(0.0), "0:00.000");
+        assert_eq!(fmt_time(59.9994), "0:59.999");
+        assert_eq!(fmt_time(59.9996), "1:00.000");
         assert_eq!(fmt_time(75.25), "1:15.250");
     }
 }

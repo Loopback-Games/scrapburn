@@ -207,7 +207,6 @@ impl MenuHits {
 
 /// Race status for the pause preview.
 pub struct PauseInfo {
-    pub review: Option<crate::hud::LapReview>,
     pub position: usize,
     pub racers: usize,
     /// The lap being driven (1-based) and the race length, if it has one.
@@ -219,6 +218,15 @@ pub struct PauseInfo {
     pub track: usize,
     /// Round and rounds, in a circuit.
     pub circuit: Option<(usize, usize)>,
+}
+
+/// Time Trial timing captured at the gates, shared by pause and finish.
+pub struct TrialInfo {
+    pub review: crate::hud::LapReview,
+    pub laps: u32,
+    pub best: Option<f64>,
+    pub track: &'static str,
+    pub finish: Option<f64>,
 }
 
 /// One line of the results table.
@@ -294,6 +302,7 @@ pub enum Extra {
         slots: usize,
     },
     Pause(PauseInfo),
+    Trial(TrialInfo),
     Results(ResultsInfo),
 }
 
@@ -344,6 +353,7 @@ fn header(v: &MenuView) -> (String, String) {
         Screen::Paused => ("Race menu".into(), "Paused"),
         Screen::Results => {
             let kicker = match &v.extra {
+                Extra::Trial(_) => "Time trial".into(),
                 Extra::Results(r) => match (r.circuit, r.finished) {
                     (Some(_), _) if r.champion.is_some() => {
                         format!("Circuit champion: {}", r.champion.as_deref().unwrap_or(""))
