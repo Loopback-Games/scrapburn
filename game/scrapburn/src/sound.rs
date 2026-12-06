@@ -1,9 +1,10 @@
 //! Turns race state and events into mixer commands.
 
 use glam::Vec3;
-use rivet_audio::{Audio, Bus, Command, Sfx, Theme};
+use rivet_audio::{Audio, Bus, Command, EngineVoice, Sfx, Theme};
 
-use crate::combat::{CombatEvent, ItemKind};
+use crate::combat::{CombatEvent, ItemKind, NAIL_INTERVAL_MS, NAILS_PER_BURST};
+use crate::kart::{KARTS, VehicleType};
 use crate::menu::{MenuInput, Screen};
 use crate::prefs;
 use crate::race::{Phase, Race, RaceEvent};
@@ -25,16 +26,7 @@ pub fn spatial(ear: Vec3, right: Vec3, pos: Vec3, range: f32) -> (f32, f32) {
     (gain, pan * 0.85)
 }
 
-/// Engine revs (0..~1.1) for a speed ratio (of top speed): idle at rest, climbing through
-/// five gears and dropping at each shift, still pulling in top gear above top speed (boosts).
-pub fn engine_rpm(ratio: f32) -> f32 {
-    const SHIFTS: [f32; 6] = [0.0, 0.16, 0.34, 0.54, 0.76, 1.0];
-    let r = ratio.max(0.0);
-    let g = (0..5).find(|&g| r < SHIFTS[g + 1]).unwrap_or(4);
-    let t = ((r - SHIFTS[g]) / (SHIFTS[g + 1] - SHIFTS[g])).min(1.3);
-    let floor = if g == 0 { 0.16 } else { 0.42 };
-    floor + (0.95 - floor) * t
-}
+pub use rivet_audio::engine_rpm;
 
 /// Where the player hears from: the camera position and its right vector.
 #[derive(Debug, Clone, Copy)]
@@ -143,16 +135,15 @@ pub fn final_lap(race: &Race, focus: usize) -> bool {
             .is_some_and(|r| r.finish.is_none() && !r.out && r.laps.laps() + 1 >= race.laps_to_win)
 }
 
-/// Remembers what was playing to detect starts (boosts, countdown steps, new nails).
+/// Remembers continuous sounds and countdown transitions between frames.
 #[derive(Default)]
 pub struct SoundDirector {
     boosting: Vec<bool>,
     countdown_step: i32,
-    nails: usize,
     silent: bool,
-    /// Last speed and smoothed engine load per kart (load comes from acceleration).
+    /// Last speed estimates load for racers whose pedal input is remote.
     speeds: Vec<f32>,
-    loads: Vec<f32>,
+    voices: Vec<Option<EngineVoice>>,
     last_time: f64,
 }
 
@@ -196,18 +187,35 @@ impl SoundDirector {
             }
             return;
         }
+        if self.voices.len() > race.racers.len() && !self.silent {
+            audio.send(Command::StopLoops);
+        }
         self.silent = false;
         self.boosting.resize(race.racers.len(), false);
         self.speeds.resize(race.racers.len(), 0.0);
-        self.loads.resize(race.racers.len(), 0.0);
+        self.voices.resize(race.racers.len(), None);
         let dt = (race.time - self.last_time).clamp(0.0, 0.1) as f32;
         self.last_time = race.time;
 
         for (i, r) in race.racers.iter().enumerate() {
-            let (gain, pan) = spatial(ear, right, r.state.position, HEARING);
+            let (gain, pan) = if r.out {
+                (0., 0.)
+            } else {
+                spatial(ear, right, r.state.position, HEARING)
+            };
             let max = r.params.max_speed + r.params.boost_tiers[2].speed;
             let speed = r.state.speed().abs();
             let rpm = engine_rpm(speed / max);
+            let voice = match KARTS[r.design].kind {
+                VehicleType::Car => EngineVoice::Sport,
+                VehicleType::Truck => EngineVoice::Diesel,
+                VehicleType::Atv => EngineVoice::Quad,
+                VehicleType::DirtBike => EngineVoice::Motocross,
+            };
+            if self.voices[i] != Some(voice) {
+                audio.send(Command::Voice { id: i as u8, voice });
+                self.voices[i] = Some(voice);
+            }
             // Engine load: accelerating or boosting means on the throttle.
             let accel = if dt > 0.0 {
                 (speed - self.speeds[i]) / dt
@@ -218,19 +226,20 @@ impl SoundDirector {
             let want = if r.state.boost_timer > 0.0 {
                 1.0
             } else {
-                (accel / 8.0).clamp(0.0, 1.0)
+                r.throttle
+                    .unwrap_or_else(|| (accel / 8.0 + speed / max * 0.35).clamp(0.0, 1.0))
             };
-            self.loads[i] += (want - self.loads[i]) * 0.2;
             let me = if i == focus { 1.0 } else { 0.7 };
             audio.send(Command::Engine {
                 id: i as u8,
                 rpm,
-                load: self.loads[i],
+                load: want,
                 gain: gain * me,
                 pan,
             });
-            let skid = if r.state.drift.is_some() && r.state.grounded {
-                0.35 + 0.15 * r.state.drift.map_or(0.0, |d| d.charge.min(2.0))
+            let skid = if r.state.grounded && (r.state.drift.is_some() || r.state.spin > 0.) {
+                let lateral_speed = r.state.velocity.dot(r.state.rotation * Vec3::X).abs();
+                (lateral_speed / 12.).min(1.) * 0.65
             } else {
                 0.0
             };
@@ -272,26 +281,24 @@ impl SoundDirector {
             self.countdown_step = step;
         }
 
-        // One nail-shot per nail fired.
-        let nails = race.combat.nails.len();
-        if nails > self.nails {
-            audio.send(Command::Play {
-                sfx: Sfx::NailShot,
-                gain: 0.5,
-                pan: 0.0,
-            });
-        }
-        self.nails = nails;
-
-        let orb_gain = race
+        let (gain, pan) = race
             .combat
             .orbs
             .iter()
-            .map(|o| spatial(ear, right, o.pos, 120.0).0)
-            .fold(0.0f32, f32::max);
-        audio.send(Command::OrbHum { gain: orb_gain });
+            .map(|orb| spatial(ear, right, orb.pos, 120.0))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or((0., 0.));
+        audio.send(Command::OrbHum { gain, pan });
 
         for e in events {
+            if matches!(*e, RaceEvent::Finish { racer, .. } if racer == focus) {
+                audio.send(Command::Play {
+                    sfx: Sfx::Finish,
+                    gain: 1.,
+                    pan: 0.,
+                });
+                continue;
+            }
             if let RaceEvent::Eliminated { racer, .. } = *e {
                 let (gain, pan) = spatial(ear, right, race.racers[racer].state.position, 400.0);
                 audio.send(Command::Play {
@@ -313,10 +320,35 @@ impl SoundDirector {
                     racer,
                     item: ItemKind::Harpoon,
                 } => (Sfx::Harpoon, at(racer), 1.0),
+                CombatEvent::Fire {
+                    racer,
+                    item: ItemKind::Shockwave,
+                } => (Sfx::Shockwave, at(racer), 1.0),
+                CombatEvent::Fire {
+                    racer,
+                    item: ItemKind::Scattershot,
+                } => (Sfx::Scattershot, at(racer), 1.0),
+                CombatEvent::Fire {
+                    racer,
+                    item: ItemKind::Nailer,
+                } => (
+                    Sfx::NailBurst {
+                        rounds: NAILS_PER_BURST,
+                        interval_ms: NAIL_INTERVAL_MS,
+                    },
+                    at(racer),
+                    0.5,
+                ),
+                CombatEvent::Fire {
+                    racer,
+                    item: ItemKind::HolyGrenade,
+                } => (Sfx::HolyChimes, at(racer), 1.),
                 CombatEvent::Fire { .. } => continue,
                 CombatEvent::Hit { victim, .. } => (Sfx::Hit, at(victim), 1.0),
                 CombatEvent::Zap { victim } => (Sfx::Zap, at(victim), 1.0),
-                CombatEvent::Explode { pos, .. } => (Sfx::Explosion, pos, 1.0),
+                CombatEvent::HolyBlast { pos } | CombatEvent::Explode { pos, .. } => {
+                    (Sfx::Explosion, pos, 1.0)
+                }
                 CombatEvent::Slingshot { racer } => (Sfx::Whoosh, at(racer), 1.0),
             };
             let (gain, pan) = spatial(ear, right, pos, 220.0);

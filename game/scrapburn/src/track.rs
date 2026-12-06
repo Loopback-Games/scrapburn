@@ -3,6 +3,7 @@
 
 pub mod canyon;
 mod castle;
+mod easter_eggs;
 mod observatory;
 
 use glam::{Mat4, Quat, Vec2, Vec3};
@@ -396,6 +397,8 @@ pub struct Track {
     pub fall_y: f32,
     /// Where live fire burns (torch tops), for flame particles.
     pub flames: Vec<Vec3>,
+    /// Lens transforms in left-to-right countdown order on the start gantry.
+    pub start_lights: [Mat4; 3],
     /// Road, curbs, barriers, pads, start line, gantry.
     pub road: MeshData,
     pub terrain: MeshData,
@@ -568,19 +571,7 @@ fn quad_colors(m: &mut MeshData, v: [Vec3; 4], uv: [[f32; 2]; 4], colors: [[f32;
 
 /// Appends a quad (counter-clockwise front face) with per-corner UVs.
 fn quad(m: &mut MeshData, v: [Vec3; 4], uv: [[f32; 2]; 4], color: [f32; 4], mat: u32) {
-    let n = (v[1] - v[0]).cross(v[2] - v[0]).normalize_or_zero();
-    let base = m.vertices.len() as u32;
-    for (p, t) in v.iter().zip(uv) {
-        m.vertices.push(Vertex {
-            pos: p.to_array(),
-            normal: n.to_array(),
-            uv: t,
-            color,
-            material: mat,
-        });
-    }
-    m.indices
-        .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    quad_colors(m, v, uv, [color; 4], mat);
 }
 
 /// A box with a world-space triplanar material, transformed by `xf`.
@@ -1192,6 +1183,15 @@ pub fn route_preview(def: &TrackDef) -> Vec<Vec3> {
         .collect()
 }
 
+/// Centerline index and lateral offset of a staggered starting stall.
+pub(crate) fn grid_slot(seat: usize, samples: usize) -> (usize, f32) {
+    let back = (4 + seat * 2) % samples;
+    (
+        (samples - back) % samples,
+        if seat.is_multiple_of(2) { -3.2 } else { 3.2 },
+    )
+}
+
 pub fn build_track(def: &TrackDef) -> Track {
     let st = def.style;
     let flat = resampled_loop(def.points);
@@ -1291,6 +1291,7 @@ pub fn build_track(def: &TrackDef) -> Track {
         [t[0] * dark, t[1] * dark, t[2] * dark, edge_mix]
     };
 
+    // Use the rendered triangles for contact too, especially where the bank changes.
     // Road surface first, strip by strip (each strip contiguous, so its UVs can be checked).
     for strip in strips.windows(2) {
         let (a, b) = (strip[0], strip[1]);
@@ -1306,6 +1307,7 @@ pub fn build_track(def: &TrackDef) -> Track {
                 edge(i + 1, b, 0.0),
                 edge(i + 1, a, 0.0),
             ];
+            col.quad(v, Surface::Road);
             quad_colors(
                 &mut road,
                 v,
@@ -1320,16 +1322,6 @@ pub fn build_track(def: &TrackDef) -> Track {
             );
         }
     }
-    for i in 0..n {
-        let v = [
-            edge(i, -1.0, 0.0),
-            edge(i, 1.0, 0.0),
-            edge(i + 1, 1.0, 0.0),
-            edge(i + 1, -1.0, 0.0),
-        ];
-        col.quad(v, Surface::Road);
-    }
-
     // Curbs, barriers.
     let concrete = material(st.barrier_low as u32, st.barrier_low as u32, 0);
     let metal = material(st.barrier_high as u32, st.barrier_high as u32, 0);
@@ -1561,6 +1553,11 @@ pub fn build_track(def: &TrackDef) -> Track {
         let frame =
             Mat4::from_rotation_translation(Quat::from_rotation_y(fwd.x.atan2(fwd.z)), center);
         sector_structure(&mut road, &mut solids, def, frame);
+        if k == 0 {
+            easter_eggs::decorate(&mut road, def.id, frame);
+        } else if k == 1 {
+            easter_eggs::second_landmark(&mut road, def.id, frame);
+        }
         if def.id == TrackId::Grindstone {
             castle::gate_standards(&mut road, frame);
         }
@@ -1591,18 +1588,66 @@ pub fn build_track(def: &TrackDef) -> Track {
         );
     }
 
-    // Checkered start line across the road at checkpoint 0.
-    {
-        let (c, f, r, u) = frames[0];
+    let deck = |sample: usize, across: f32, lift: f32| {
+        let (c, _, r, up) = frames[sample % n];
+        c + r * across + up * lift
+    };
+    // Open-backed grid boxes follow the bank at both ends of each stall.
+    let paint = material(0, 0, UNTEXTURED);
+    for seat in 0..crate::netplay::MAX_RACERS {
+        let (i, lane) = grid_slot(seat, n);
+        let (back, front) = ((i + n - 1) % n, (i + 1) % n);
+        let corner = |sample, offset| deck(sample, lane + offset, 0.028);
+        let left = corner(front, -1.22);
+        let right = corner(front, 1.22);
+        let color = [0.87, 0.81, 0.66, 0.];
+        quad(
+            &mut road,
+            [
+                left.lerp(corner(i, -1.22), 0.09),
+                right.lerp(corner(i, 1.22), 0.09),
+                right,
+                left,
+            ],
+            [[0.; 2]; 4],
+            color,
+            paint,
+        );
+        for side in [-1.22, 1.10] {
+            quad(
+                &mut road,
+                [
+                    corner(back, side),
+                    corner(back, side + 0.12),
+                    corner(front, side + 0.12),
+                    corner(front, side),
+                ],
+                [[0.; 2]; 4],
+                color,
+                paint,
+            );
+        }
+    }
+
+    // Lay the checkers on both segments meeting at the lap seam.
+    let start_lights = {
+        let (c, f, r, _) = frames[0];
         let cols = 10;
         let sq = 2.0 * ROAD_HALF_WIDTH / cols as f32;
         for row in 0..2 {
             for k in 0..cols {
-                let a = c
-                    + r * (-ROAD_HALF_WIDTH + k as f32 * sq)
-                    + f * (row as f32 * sq - sq)
-                    + u * 0.015;
-                let v = [a, a + r * sq, a + r * sq + f * sq, a + f * sq];
+                let corner = |col, edge: usize| {
+                    let across = -ROAD_HALF_WIDTH + col as f32 * sq;
+                    let neighbor = if edge == 0 { n - 1 } else { 1 };
+                    let fraction = if edge == 1 { 0. } else { sq / SAMPLE_SPACING };
+                    deck(0, across, 0.02).lerp(deck(neighbor, across, 0.02), fraction)
+                };
+                let v = [
+                    corner(k, row),
+                    corner(k + 1, row),
+                    corner(k + 1, row + 1),
+                    corner(k, row + 1),
+                ];
                 let dark = (row + k) % 2 == 0;
                 let col4 = if dark {
                     [0.06, 0.06, 0.07, 0.0]
@@ -1651,11 +1696,57 @@ pub fn build_track(def: &TrackDef) -> Track {
             Mat4::from_rotation_translation(rot, beam - Vec3::Y * 0.65 - f * 0.45),
             st.gantry_glow,
         );
-    }
+        let panel = Mat4::from_rotation_translation(rot, beam - Vec3::Y * 1.55);
+        for x in [-1.25, 1.25] {
+            textured_box(
+                &mut road,
+                Vec3::new(0.095, 0.48, 0.12),
+                panel * Mat4::from_translation(Vec3::new(x, 0.88, -0.40)),
+                st.gantry,
+                [0.47, 0.48, 0.49],
+            );
+        }
+        textured_box(
+            &mut road,
+            Vec3::new(1.62, 0.48, 0.22),
+            panel * Mat4::from_translation(Vec3::NEG_Z * 0.55),
+            st.gantry,
+            [0.23, 0.24, 0.25],
+        );
+        [-1., 0., 1.].map(|x| {
+            panel
+                * Mat4::from_scale_rotation_translation(
+                    Vec3::new(0.34, 0.34, 0.14),
+                    Quat::IDENTITY,
+                    Vec3::new(x, 0., -0.78),
+                )
+        })
+    };
 
     // Boost pads on the two long straights: glowing chevron strips.
     let mut boost_pads = Vec::new();
     for at in def.pads.iter().map(|f| (f * n as f32) as usize) {
+        // Paired entrance lights narrow toward the boost lane. Paint them on
+        // the bank so drivers can line up before the chevrons come into view.
+        for back in [3, 6, 9] {
+            let i = (at + n - back) % n;
+            for side in [-1., 1.] {
+                let offset = side * (PAD_HALF_WIDTH + back as f32 * 0.18);
+                let corner = |sample, x| deck(sample, offset + x, 0.032);
+                quad(
+                    &mut road,
+                    [
+                        corner(i, -0.17),
+                        corner(i, 0.17),
+                        corner(i + 1, 0.11 - side * 0.24),
+                        corner(i + 1, -0.11 - side * 0.24),
+                    ],
+                    [[0.; 2]; 4],
+                    st.pad_glow.0,
+                    material(0, 0, UNTEXTURED | EMISSIVE),
+                );
+            }
+        }
         for k in 0..PAD_SEGMENTS {
             let i = at + k;
             let (c0, _, r0, u0) = frames[i % n];
@@ -1909,6 +2000,7 @@ pub fn build_track(def: &TrackDef) -> Track {
         walled: wall_h > 0.0,
         fall_y: centerline.iter().map(|c| c.y).fold(f32::MAX, f32::min) - 12.0,
         flames,
+        start_lights,
         road,
         terrain: terrain_mesh,
         props,

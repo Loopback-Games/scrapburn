@@ -2,15 +2,15 @@
 
 use glam::Vec3;
 use rivet_ai::{BotDriver, RacingLine};
-use rivet_physics::{DriveInput, VehicleParams, VehicleState, collide_karts, step_graded};
+use rivet_physics::{
+    BodyContact, DriveInput, VehicleParams, VehicleState, collide_chassis, step_graded,
+};
 
 use crate::combat::{Combat, CombatEvent};
 use crate::laps::{LapEvent, LapTracker};
 use crate::track::Track;
 
 pub const COUNTDOWN: f32 = 3.0;
-/// Preserve the original kart-to-kart buffer around each wall contact sphere.
-const CONTACT_BUFFER: f32 = 1.25;
 /// Mass of an average kart (kg); seats vary around it.
 pub const BASE_MASS: f32 = 300.0;
 const START_BOOST: (f32, f32) = (6.0, 0.9);
@@ -99,6 +99,8 @@ pub enum Phase {
 pub struct Racer {
     /// Signed driver input for the visible steering linkage.
     pub steering: f32,
+    /// Last locally simulated pedal input, when available.
+    pub throttle: Option<f32>,
     pub design: usize,
     pub state: VehicleState,
     pub prev: VehicleState,
@@ -132,6 +134,19 @@ pub struct Racer {
 }
 
 impl Racer {
+    fn contact(&self) -> BodyContact {
+        BodyContact::new(&self.params, self.mass)
+    }
+
+    fn drive(&mut self, input: DriveInput, track: &Track, racing: bool, dt: f32) {
+        self.steering = input.steer;
+        self.throttle = Some(input.throttle);
+        step_kart(&mut self.state, &self.params, input, track, dt);
+        if !racing {
+            hold_on_grid(self);
+        }
+    }
+
     pub fn equip(&mut self, design: usize) {
         self.design = design;
         (
@@ -182,12 +197,9 @@ pub fn grid_spots(track: &Track, n: usize) -> Vec<(Vec3, f32)> {
     let len = cl.len() - 1;
     (0..n)
         .map(|k| {
-            let row = k / 2;
-            let back = 4 + row * 4 + (k % 2) * 2; // points (2 m each) behind the line
-            let i = (len - back % len) % len;
+            let (i, side) = crate::track::grid_slot(k, len);
             let f = (cl[(i + 1) % len] - cl[(i + len - 1) % len]).normalize();
-            let right = f.cross(Vec3::Y).normalize();
-            let side = if k % 2 == 0 { -3.2 } else { 3.2 };
+            let right = f.cross(track.road_up[i]).normalize();
             (cl[i] + right * side, f.x.atan2(f.z))
         })
         .collect()
@@ -216,6 +228,7 @@ impl Race {
                 laps.start(0.0);
                 Racer {
                     steering: 0.,
+                    throttle: None,
                     design: 0,
                     prev: state.clone(),
                     state,
@@ -396,19 +409,12 @@ impl Race {
     /// snapshots). Handles respawns locally; pushes off other karts without moving them.
     pub fn step_own(&mut self, track: &Track, i: usize, input: DriveInput, dt: f32) {
         let racing = self.phase == Phase::Racing;
-        let others: Vec<(Vec3, VehicleState, f32, f32)> = self
+        let others: Vec<(VehicleState, BodyContact)> = self
             .racers
             .iter()
             .enumerate()
             .filter(|&(j, o)| j != i && !o.out)
-            .map(|(_, o)| {
-                (
-                    o.state.position,
-                    o.state.clone(),
-                    o.mass,
-                    o.params.body_radius,
-                )
-            })
+            .map(|(_, o)| (o.state.clone(), o.contact()))
             .collect();
         let line = &self.line;
         let r = &mut self.racers[i];
@@ -419,16 +425,13 @@ impl Race {
         let input = if !racing {
             DriveInput::default()
         } else if let Some(bot) = r.bot.as_mut() {
-            let near: Vec<Vec3> = others.iter().map(|o| o.0).collect();
+            let near: Vec<Vec3> = others.iter().map(|(other, _)| other.position).collect();
             bot.drive(&r.state, &r.params, line, &near, 1.0, dt)
         } else {
             input
         };
-        r.steering = input.steer;
-        step_kart(&mut r.state, &r.params, input, track, dt);
-        if !racing {
-            hold_on_grid(r);
-        } else {
+        r.drive(input, track, racing, dt);
+        if racing {
             Self::track_direction(line, r, dt);
         }
         let p = r.state.position;
@@ -437,14 +440,9 @@ impl Race {
         if p.y < track.fall_y || r.off_track > OFF_TRACK_SECONDS {
             Self::respawn(r, track);
         }
-        for (_, mut other, mass, radius) in others {
-            collide_karts(
-                &mut r.state,
-                r.mass,
-                &mut other,
-                mass,
-                (r.params.body_radius + radius) * 0.5 * CONTACT_BUFFER,
-            );
+        let own_shape = r.contact();
+        for (mut other, shape) in others {
+            collide_chassis(&mut r.state, own_shape, &mut other, shape);
         }
     }
 
@@ -529,7 +527,13 @@ impl Race {
         }
 
         let player_progress = self.player.map(|p| self.progress(p, track));
-        let positions: Vec<Vec3> = self.racers.iter().map(|r| r.state.position).collect();
+        // Dodge only considers karts strictly ahead, so the same snapshot can serve every bot.
+        let positions: Vec<Vec3> = self
+            .racers
+            .iter()
+            .filter(|r| !r.out)
+            .map(|r| r.state.position)
+            .collect();
         for i in 0..self.racers.len() {
             let progress = self.progress(i, track);
             let r = &mut self.racers[i];
@@ -554,23 +558,14 @@ impl Race {
                         1.0 + (1.0 - CATCH_UP.0) * gap
                     }
                 });
-                let others: Vec<Vec3> = positions
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| *j != i)
-                    .map(|(_, p)| *p)
-                    .collect();
-                nearest
-                    .map(|i| bot.drive_at(&r.state, &r.params, (&self.line, i), &others, scale, dt))
+                nearest.map(|i| {
+                    bot.drive_at(&r.state, &r.params, (&self.line, i), &positions, scale, dt)
+                })
             } else {
                 Some(player_input)
             };
             if let Some(input) = input {
-                r.steering = input.steer;
-                step_kart(&mut r.state, &r.params, input, track, dt);
-                if !racing {
-                    hold_on_grid(r);
-                }
+                r.drive(input, track, racing, dt);
             }
 
             if racing {
@@ -628,13 +623,8 @@ impl Race {
                 if ra.out || rb.out {
                     continue;
                 }
-                collide_karts(
-                    &mut ra.state,
-                    ra.mass,
-                    &mut rb.state,
-                    rb.mass,
-                    (ra.params.body_radius + rb.params.body_radius) * 0.5 * CONTACT_BUFFER,
-                );
+                let (a_shape, b_shape) = (ra.contact(), rb.contact());
+                collide_chassis(&mut ra.state, a_shape, &mut rb.state, b_shape);
             }
         }
         if racing && self.elimination {
@@ -648,7 +638,7 @@ impl Race {
             let standings: Vec<usize> = self
                 .standings(track)
                 .into_iter()
-                .filter(|&i| self.racers[i].finish.is_none())
+                .filter(|&i| !self.racers[i].out && self.racers[i].finish.is_none())
                 .collect();
             let (spins, vels): (Vec<f32>, Vec<Vec3>) = self
                 .racers

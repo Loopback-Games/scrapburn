@@ -5,14 +5,6 @@ use rivet_audio::{Command, Mixer};
 
 const RATE: u32 = 48_000;
 
-fn gear_rpm(ratio: f32) -> f32 {
-    const SHIFTS: [f32; 6] = [0.0, 0.16, 0.34, 0.54, 0.76, 1.0];
-    let g = (0..5).find(|&g| ratio < SHIFTS[g + 1]).unwrap_or(4);
-    let t = ((ratio - SHIFTS[g]) / (SHIFTS[g + 1] - SHIFTS[g])).min(1.3);
-    let floor = if g == 0 { 0.16 } else { 0.42 };
-    floor + (0.95 - floor) * t
-}
-
 fn main() -> std::io::Result<()> {
     let path = std::env::args()
         .nth(1)
@@ -33,7 +25,7 @@ fn main() -> std::io::Result<()> {
         };
         m.apply(Command::Engine {
             id: 0,
-            rpm: gear_rpm(ratio),
+            rpm: rivet_audio::engine_rpm(ratio),
             load,
             gain: 0.9,
             pan: 0.0,

@@ -130,7 +130,7 @@ fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
 }
 
 /// A 5x7 pixel font: the characters the posters need.
-fn glyph(c: char) -> Option<[&'static str; 7]> {
+pub(crate) fn glyph(c: char) -> Option<[&'static str; 7]> {
     Some(match c {
         'A' => [
             ".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#",

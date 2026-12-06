@@ -18,7 +18,7 @@ use scrapburn::args::{Args, MenuShot, Mode};
 use scrapburn::bench::{Bench, BenchPhase};
 use scrapburn::camera::ChaseCamera;
 use scrapburn::circuit::{Circuit, Event};
-use scrapburn::combat::CombatEvent;
+use scrapburn::combat::{CombatEvent, ItemKind, SHOCK_RADIUS};
 use scrapburn::controls::{
     SteerRamp, actions, capture_presses, drive_input, menu_input, menu_input_typing,
 };
@@ -290,6 +290,9 @@ struct FxMeshes {
     shell: GpuMesh,
     core: GpuMesh,
     nail: GpuMesh,
+    scatter: GpuMesh,
+    grenade: GpuMesh,
+    signal_lens: GpuMesh,
     chain: GpuMesh,
     hook: GpuMesh,
     orb: GpuMesh,
@@ -634,6 +637,13 @@ impl Game {
             shell: g(fx_meshes::item_shell()),
             core: g(fx_meshes::item_core()),
             nail: g(fx_meshes::nail()),
+            scatter: g(fx_meshes::scatter_bolt()),
+            grenade: g(fx_meshes::holy_grenade()),
+            signal_lens: g(fx_meshes::sphere(
+                2,
+                [1., 1., 1., 0.],
+                rivet_render::EMISSIVE,
+            )),
             chain: g(fx_meshes::chain()),
             hook: g(fx_meshes::hook_head()),
             orb: g(fx_meshes::sphere(
@@ -2140,14 +2150,18 @@ impl Game {
                         0.4,
                     );
                 }
-                CombatEvent::Explode { pos, .. } => {
+                CombatEvent::HolyBlast { pos } | CombatEvent::Explode { pos, .. } => {
                     fx_burst(
                         &mut self.combat_fx,
                         &mut rng,
                         pos,
                         160,
                         24.0,
-                        [3.0, 9.0, 3.5, 1.0],
+                        if matches!(c, CombatEvent::HolyBlast { .. }) {
+                            [9., 7., 2., 1.]
+                        } else {
+                            [3.0, 9.0, 3.5, 1.0]
+                        },
                         1.1,
                         1.0,
                     );
@@ -2194,6 +2208,27 @@ impl Game {
                         0.25,
                         0.4,
                     );
+                }
+                CombatEvent::Fire {
+                    racer,
+                    item: ItemKind::Shockwave,
+                } => {
+                    let state = &self.race.racers[racer].state;
+                    for i in 0..80 {
+                        let (x, z) = (i as f32 * std::f32::consts::TAU / 80.0).sin_cos();
+                        let radial = state.rotation * Vec3::new(x, 0.0, z);
+                        self.combat_fx.spawn(Particle {
+                            pos: state.position + Vec3::Y * 0.45 + radial,
+                            vel: radial * ((SHOCK_RADIUS - 1.) / 0.32),
+                            life: 0.32,
+                            age: 0.,
+                            size: (0.55, 0.20),
+                            color: ([4., 1.2, 8., 1.], [0.7, 0.2, 2., 0.]),
+                            gravity: 0.,
+                            drag: 0.,
+                            blend: Blend::Additive,
+                        });
+                    }
                 }
                 CombatEvent::Fire { .. } => {}
             }
@@ -2448,6 +2483,22 @@ impl Game {
             }
             // Scenery: frustum-culled; small props dropped far away; shadows only near the focus.
             let frustum = rivet_render::Frustum::from_view_proj(&(view.proj * view.view));
+            if frustum.sphere_visible(self.track.start_lights[1].transform_point3(Vec3::ZERO), 2.) {
+                for (lamp, &model) in self.track.start_lights.iter().enumerate() {
+                    let tint = match self.race.phase {
+                        Phase::Countdown(left) if left <= (3 - lamp) as f32 => [0.88, 0.018, 0.004],
+                        Phase::Racing if self.race.time < 1.5 => [0.025, 0.92, 0.065],
+                        _ => [0.012, 0.010, 0.012],
+                    };
+                    draws.push(Draw {
+                        mesh: &self.fx_meshes.signal_lens,
+                        model,
+                        joints: None,
+                        casts_shadow: false,
+                        tint,
+                    });
+                }
+            }
             if let Some(canyon) = &self.track.canyon {
                 for model in canyon.skips(view.time) {
                     if frustum.sphere_visible(model.transform_point3(-Vec3::Y * 2.5), 5.6) {
@@ -2502,18 +2553,38 @@ impl Game {
                     tint: [1.0; 3],
                 });
             }
+            for g in &self.race.combat.grenades {
+                // One golden flash per count. The cross turns so it reads from either lane.
+                let flash = g.fuse.fract().powi(4);
+                draws.push(Draw {
+                    mesh: &self.fx_meshes.grenade,
+                    model: Mat4::from_scale_rotation_translation(
+                        Vec3::splat(0.62),
+                        glam::Quat::from_rotation_y(g.fuse * 1.9),
+                        g.pos,
+                    ),
+                    joints: None,
+                    casts_shadow: true,
+                    tint: [1. + flash, 0.90 + flash, 0.70 + flash],
+                });
+            }
             for n in &self.race.combat.nails {
                 let dir = n.vel.normalize_or(Vec3::Z);
-                let m = Mat4::from_rotation_translation(
-                    glam::Quat::from_rotation_arc(Vec3::Z, dir),
-                    n.pos,
-                );
+                let heading = glam::Quat::from_rotation_arc(Vec3::Z, dir);
+                let (mesh, rotation) = if n.item == ItemKind::Scattershot {
+                    (
+                        &self.fx_meshes.scatter,
+                        heading * glam::Quat::from_rotation_z(self.attract_t * 18.),
+                    )
+                } else {
+                    (&self.fx_meshes.nail, heading)
+                };
                 draws.push(Draw {
-                    mesh: &self.fx_meshes.nail,
-                    model: m,
+                    mesh,
+                    model: Mat4::from_rotation_translation(rotation, n.pos),
                     joints: None,
                     casts_shadow: false,
-                    tint: [1.0; 3],
+                    tint: [1.; 3],
                 });
             }
             for (from, to) in self.race.combat.chains(&self.race.racers) {
@@ -2872,6 +2943,18 @@ impl Game {
             };
             let hits = menu_draw::draw(&mut self.overlay, w, h, &view);
             self.menu_hits = Some((self.menu.screen, hits));
+        } else if let Some((place, time)) = self.race.racers[focus].finish
+            && !self.race.racers[focus].out
+            && self.race.time - time <= RESULTS_DELAY
+        {
+            hud::draw_finish(
+                &mut self.overlay,
+                w,
+                h,
+                place,
+                time,
+                self.settings.prefs.hud.scale,
+            );
         } else {
             let race = &self.race;
             let r = &race.racers[focus];

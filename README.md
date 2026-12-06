@@ -35,7 +35,10 @@ Drive through an item box to get one of these. The odds are weighted by your pos
 
 - **Nailer**: a burst of nails that spins out whoever it hits.
 - **Harpoon**: hooks the kart ahead and slingshots you past.
-- **Plasma Orb**: a slow plasma orb that hunts the leader and zaps everyone it passes.
+- **Scattershot** fires five short-range bolts in a fan.
+- **Holy Hand Grenade** drops behind your kart. Three seconds later it spins nearby rivals who are in sight of the blast.
+- **Shockwave** spins nearby rivals in every direction. Walls block the pulse.
+- **Plasma Orb** hunts the leader and zaps racers along its path. Only the last of two or more active racers can pick one up, with an 8% chance per box.
 
 ### Controls
 

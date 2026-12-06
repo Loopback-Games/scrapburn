@@ -1,4 +1,4 @@
-//! Item boxes and weapons: Nailer, Harpoon, Plasma Orb.
+//! Position-weighted item boxes and race weapons.
 
 use glam::Vec3;
 use rivet_ai::RacingLine;
@@ -12,12 +12,18 @@ const PICKUP_RADIUS: f32 = 2.8;
 const BOX_LANES: [f32; 4] = [-4.5, -1.5, 1.5, 4.5];
 const BOX_HEIGHT: f32 = 1.0;
 
-const NAILS_PER_BURST: u32 = 12;
-const NAIL_INTERVAL: f32 = 0.05;
+pub(crate) const NAILS_PER_BURST: u8 = 12;
+pub(crate) const NAIL_INTERVAL_MS: u16 = 50;
+const NAIL_INTERVAL: f32 = NAIL_INTERVAL_MS as f32 / 1000.0;
 const NAIL_SPEED: f32 = 90.0;
 const NAIL_LIFE: f32 = 0.8;
 const NAIL_HIT_RADIUS: f32 = 1.3;
 const NAIL_SPIN: (f32, f32) = (0.6, 0.75);
+
+pub(crate) const GRENADE_FUSE: f32 = 3.0;
+const GRENADE_RADIUS: f32 = 12.0;
+
+pub const SHOCK_RADIUS: f32 = 9.0;
 
 const HOOK_SPEED: f32 = 120.0;
 const HOOK_RANGE: (f32, f32) = (5.0, 70.0);
@@ -44,11 +50,17 @@ pub enum ItemKind {
     Nailer,
     Harpoon,
     PlasmaOrb,
+    Scattershot,
+    Shockwave,
+    HolyGrenade,
 }
 
 impl ItemKind {
     pub fn name(self) -> &'static str {
         match self {
+            ItemKind::HolyGrenade => "HOLY HAND GRENADE",
+            ItemKind::Scattershot => "SCATTERSHOT",
+            ItemKind::Shockwave => "SHOCKWAVE",
             ItemKind::Nailer => "NAILER",
             ItemKind::Harpoon => "HARPOON",
             ItemKind::PlasmaOrb => "PLASMA ORB",
@@ -63,15 +75,17 @@ pub enum CombatEvent {
     Hit { victim: usize, item: ItemKind },
     Slingshot { racer: usize },
     Zap { victim: usize },
+    HolyBlast { pos: Vec3 },
     Explode { victim: usize, pos: Vec3 },
 }
 
 /// Combat state as seen over the network.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CombatNet {
+    pub grenades: Vec<Grenade>,
     pub boxes: Vec<bool>,
     pub held: Vec<Option<ItemKind>>,
-    pub nails: Vec<(Vec3, Vec3)>,
+    pub nails: Vec<(Vec3, Vec3, ItemKind)>,
     /// Position and target racer.
     pub orbs: Vec<(Vec3, usize)>,
     /// Owner, position, target racer.
@@ -90,8 +104,16 @@ impl ItemBox {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Grenade {
+    pub pos: Vec3,
+    pub fuse: f32,
+    pub(crate) owner: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Nail {
+    pub item: ItemKind,
     pub pos: Vec3,
     pub vel: Vec3,
     owner: usize,
@@ -166,34 +188,57 @@ fn hash(seed: u32) -> f32 {
     ((h ^ (h >> 16)) & 0xffff) as f32 / 65_536.0
 }
 
-/// Position-weighted item roll (`pos` 1-based of `racers`): leaders get Nailers, the middle
-/// Harpoons, the back of the pack the Plasma Orb. The leader never gets the orb.
+/// Only the last of at least two active racers gets the 8% orb roll.
 pub fn roll_item(pos: usize, racers: usize, seed: u32) -> ItemKind {
-    let f = if racers > 1 {
-        (pos - 1) as f32 / (racers - 1) as f32
-    } else {
-        0.0
-    };
-    let nail = 1.0 - 0.6 * f;
-    let hook = 0.35 + 0.5 * (1.0 - (2.0 * f - 1.0).abs());
-    let orb = if pos == 1 { 0.0 } else { 0.05 + 1.1 * f * f };
-    let u = hash(seed) * (nail + hook + orb);
-    if u < nail {
-        ItemKind::Nailer
-    } else if u < nail + hook {
-        ItemKind::Harpoon
-    } else {
-        ItemKind::PlasmaOrb
+    let mut roll = hash(seed);
+    if pos == racers && racers > 1 {
+        if roll < 0.08 {
+            return ItemKind::PlasmaOrb;
+        }
+        roll = (roll - 0.08) / 0.92;
     }
+    let progress = pos.saturating_sub(1) as f32 / racers.saturating_sub(1).max(1) as f32;
+    let nail = 0.35 - 0.15 * progress;
+    let hook = 0.18 + 0.20 * progress;
+    if roll < nail {
+        ItemKind::Nailer
+    } else if roll < nail + hook {
+        ItemKind::Harpoon
+    } else if roll < nail + hook + 0.24 {
+        ItemKind::Scattershot
+    } else if roll >= 0.88 + 0.05 * progress {
+        ItemKind::HolyGrenade
+    } else {
+        ItemKind::Shockwave
+    }
+}
+
+impl Nail {
+    fn launch(owner: usize, state: &VehicleState, dir: Vec3, item: ItemKind, life: f32) -> Self {
+        Self {
+            pos: state.position + dir * 1.8 + Vec3::Y * 0.4,
+            vel: dir * NAIL_SPEED + state.velocity,
+            owner,
+            item,
+            life,
+        }
+    }
+}
+
+/// A finite segment query shared by projectiles and radial effects.
+fn obstructed(world: &TriMesh, from: Vec3, delta: Vec3) -> bool {
+    let len = delta.length();
+    len > 1e-4 && world.raycast(from, delta / len, len).is_some()
 }
 
 pub struct Combat {
     pub boxes: Vec<ItemBox>,
     pub held: Vec<Option<ItemKind>>,
+    pub grenades: Vec<Grenade>,
     pub nails: Vec<Nail>,
     pub hooks: Vec<Hook>,
     pub orbs: Vec<Orb>,
-    bursts: Vec<(usize, u32, f32)>,
+    bursts: Vec<(usize, u8, f32)>,
     fire_queue: Vec<usize>,
     hold_time: Vec<f32>,
     rolls: u32,
@@ -211,6 +256,7 @@ impl Combat {
                 .map(|pos| ItemBox { pos, respawn: 0.0 })
                 .collect(),
             held: vec![None; racers],
+            grenades: Vec::new(),
             nails: Vec::new(),
             hooks: Vec::new(),
             orbs: Vec::new(),
@@ -224,9 +270,10 @@ impl Combat {
     /// What a remote machine needs to show the combat state.
     pub fn net(&self) -> CombatNet {
         CombatNet {
+            grenades: self.grenades.clone(),
             boxes: self.boxes.iter().map(ItemBox::active).collect(),
             held: self.held.clone(),
-            nails: self.nails.iter().map(|n| (n.pos, n.vel)).collect(),
+            nails: self.nails.iter().map(|n| (n.pos, n.vel, n.item)).collect(),
             orbs: self.orbs.iter().map(|o| (o.pos, o.target)).collect(),
             hooks: self
                 .hooks
@@ -246,10 +293,12 @@ impl Combat {
         for (h, item) in self.held.iter_mut().zip(&n.held) {
             *h = *item;
         }
+        self.grenades.clone_from(&n.grenades);
         self.nails = n
             .nails
             .iter()
-            .map(|&(pos, vel)| Nail {
+            .map(|&(pos, vel, item)| Nail {
+                item,
                 pos,
                 vel,
                 owner: usize::MAX,
@@ -302,7 +351,7 @@ impl Combat {
         racers
             .iter()
             .enumerate()
-            .filter(|(j, _)| *j != i)
+            .filter(|(j, r)| *j != i && !r.out && r.finish.is_none())
             .filter_map(|(j, r)| {
                 let rel = horizontal(r.state.position - me.position);
                 let d = rel.length();
@@ -323,7 +372,22 @@ impl Combat {
         let me = &racers[i].state;
         let fwd = horizontal(me.forward()).normalize_or(Vec3::Z);
         match item {
-            ItemKind::Nailer => racers.iter().enumerate().any(|(j, r)| {
+            ItemKind::HolyGrenade => racers.iter().enumerate().any(|(j, r)| {
+                let rel = horizontal(r.state.position - me.position);
+                let behind = -rel.dot(fwd);
+                j != i
+                    && !r.out
+                    && r.finish.is_none()
+                    && (8.0..110.0).contains(&behind)
+                    && (rel + fwd * behind).length() < GRENADE_RADIUS
+            }),
+            ItemKind::Shockwave => racers.iter().enumerate().any(|(j, r)| {
+                j != i
+                    && !r.out
+                    && r.finish.is_none()
+                    && r.state.position.distance(me.position) < SHOCK_RADIUS
+            }),
+            ItemKind::Nailer | ItemKind::Scattershot => racers.iter().enumerate().any(|(j, r)| {
                 let rel = horizontal(r.state.position - me.position);
                 let ahead = rel.dot(fwd);
                 j != i && (3.0..35.0).contains(&ahead) && (rel - fwd * ahead).length() < 3.0
@@ -351,7 +415,7 @@ impl Combat {
         for b in &mut self.boxes {
             b.respawn = (b.respawn - dt).max(0.0);
         }
-        for i in 0..n {
+        for (rank, &i) in standings.iter().enumerate() {
             if self.held[i].is_some() {
                 continue;
             }
@@ -362,9 +426,12 @@ impl Combat {
                 .find(|b| b.active() && b.pos.distance(p) < PICKUP_RADIUS)
             {
                 b.respawn = BOX_RESPAWN;
-                let place = standings.iter().position(|&r| r == i).map_or(n, |x| x + 1);
                 self.rolls += 1;
-                let item = roll_item(place, n, self.rolls.wrapping_mul(7919) ^ i as u32);
+                let item = roll_item(
+                    rank + 1,
+                    standings.len(),
+                    self.rolls.wrapping_mul(7919) ^ i as u32,
+                );
                 self.held[i] = Some(item);
                 self.hold_time[i] = 0.0;
                 events.push(CombatEvent::Pickup { racer: i, item });
@@ -372,7 +439,7 @@ impl Combat {
         }
 
         // Bots decide.
-        for i in 0..n {
+        for &i in standings {
             if let Some(item) = self.held[i] {
                 self.hold_time[i] += dt;
                 if racers[i].bot.is_some()
@@ -385,12 +452,52 @@ impl Combat {
 
         // Fire.
         for i in std::mem::take(&mut self.fire_queue) {
+            if !standings.contains(&i) {
+                continue;
+            }
             let Some(item) = self.held[i].take() else {
                 continue;
             };
             events.push(CombatEvent::Fire { racer: i, item });
             let me = &racers[i].state;
             match item {
+                ItemKind::HolyGrenade => {
+                    let back = -horizontal(me.forward()).normalize_or(Vec3::Z);
+                    let origin = me.position + Vec3::Y * 0.65;
+                    let distance = world
+                        .raycast(origin, back, 3.5)
+                        .map_or(3.5, |hit| (hit.t - 0.65).max(0.));
+                    let release = origin + back * distance;
+                    let pos = world
+                        .raycast(release, Vec3::NEG_Y, 35.)
+                        .map_or(release, |hit| hit.point + hit.normal * 0.62);
+                    self.grenades.push(Grenade {
+                        owner: i,
+                        pos,
+                        fuse: GRENADE_FUSE,
+                    });
+                }
+                ItemKind::Scattershot => {
+                    for lane in -2..=2 {
+                        let dir =
+                            glam::Quat::from_axis_angle(me.rotation * Vec3::Y, lane as f32 * 0.105)
+                                * me.forward();
+                        self.nails.push(Nail::launch(i, me, dir, item, 0.36));
+                    }
+                }
+                ItemKind::Shockwave => {
+                    let origin = me.position;
+                    for &victim in standings {
+                        let delta = racers[victim].state.position - origin;
+                        if victim != i
+                            && delta.length_squared() < SHOCK_RADIUS * SHOCK_RADIUS
+                            && !obstructed(world, origin, delta)
+                        {
+                            racers[victim].state.spin_out(0.55, 0.70);
+                            events.push(CombatEvent::Hit { victim, item });
+                        }
+                    }
+                }
                 ItemKind::Nailer => self.bursts.push((i, NAILS_PER_BURST, 0.0)),
                 ItemKind::Harpoon => {
                     let target = Self::harpoon_target(racers, i);
@@ -420,18 +527,40 @@ impl Combat {
             }
         }
 
+        self.grenades.retain_mut(|grenade| {
+            grenade.fuse -= dt;
+            if grenade.fuse > 0. {
+                return true;
+            }
+            events.push(CombatEvent::HolyBlast { pos: grenade.pos });
+            for &victim in standings {
+                let delta = racers[victim].state.position - grenade.pos;
+                if victim != grenade.owner
+                    && delta.length_squared() < GRENADE_RADIUS.powi(2)
+                    && !obstructed(world, grenade.pos, delta)
+                {
+                    racers[victim].state.spin_out(1.15, 0.48);
+                    events.push(CombatEvent::Hit {
+                        victim,
+                        item: ItemKind::HolyGrenade,
+                    });
+                }
+            }
+            false
+        });
+
         // Nailer bursts.
         for (owner, left, timer) in &mut self.bursts {
             *timer -= dt;
             while *timer <= 0.0 && *left > 0 {
                 let s = &racers[*owner].state;
-                let fwd = s.forward();
-                self.nails.push(Nail {
-                    pos: s.position + fwd * 1.8 + Vec3::Y * 0.4,
-                    vel: fwd * NAIL_SPEED + s.velocity,
-                    owner: *owner,
-                    life: NAIL_LIFE,
-                });
+                self.nails.push(Nail::launch(
+                    *owner,
+                    s,
+                    s.forward(),
+                    ItemKind::Nailer,
+                    NAIL_LIFE,
+                ));
                 *timer += NAIL_INTERVAL;
                 *left -= 1;
             }
@@ -445,30 +574,46 @@ impl Combat {
             nail.pos += nail.vel * dt;
             nail.life -= dt;
             let seg = nail.pos - from;
-            // Barriers and terrain stop nails.
-            let len = seg.length();
-            if len > 1e-4 && world.raycast(from, seg / len, len).is_some() {
-                return false;
-            }
+            let distance = seg.length();
+            let dir = seg.normalize_or_zero();
+            let wall = if distance > 0. {
+                world.raycast(from, dir, distance)
+            } else {
+                None
+            };
+            let mut nearest = wall.map_or(f32::INFINITY, |hit| hit.t);
+            let mut victim = None;
             for (j, r) in racers.iter().enumerate() {
-                if j == nail.owner || r.out {
+                if j == nail.owner || r.out || r.finish.is_some() {
                     continue;
                 }
-                let c = r.state.position;
-                let t = ((c - from).dot(seg) / seg.length_squared().max(1e-6)).clamp(0.0, 1.0);
-                if (from + seg * t).distance(c) < NAIL_HIT_RADIUS {
-                    hits.push(j);
-                    return false;
+                // Compare sphere entry distances with the wall on the same sweep.
+                let offset = r.state.position - from;
+                let along = offset.dot(dir);
+                let across_sq = (offset - dir * along).length_squared();
+                let chord_sq = NAIL_HIT_RADIUS.powi(2) - across_sq;
+                if chord_sq < 0. {
+                    continue;
                 }
+                let half_chord = chord_sq.sqrt();
+                let entry = (along - half_chord).max(0.);
+                if along + half_chord >= 0. && entry <= distance && entry < nearest {
+                    nearest = entry;
+                    victim = Some(j);
+                }
+            }
+            if let Some(j) = victim {
+                hits.push((j, nail.item));
+                return false;
+            }
+            if wall.is_some() {
+                return false;
             }
             nail.life > 0.0
         });
-        for j in hits {
+        for (j, item) in hits {
             nail_hit(&mut racers[j].state);
-            events.push(CombatEvent::Hit {
-                victim: j,
-                item: ItemKind::Nailer,
-            });
+            events.push(CombatEvent::Hit { victim: j, item });
         }
 
         // Harpoons.
@@ -477,13 +622,14 @@ impl Combat {
             match hook.state {
                 HookState::Flying(t) => {
                     let t = t + dt;
+                    let from = hook.pos;
                     match hook.target {
                         Some(tg) => {
                             let to = racers[tg].state.position - hook.pos;
                             if to.length() < 2.0 {
                                 hook.state = HookState::Reeling(0.0);
                             } else {
-                                hook.pos += to.normalize() * HOOK_SPEED * dt;
+                                hook.pos += to.clamp_length_max(HOOK_SPEED * dt);
                                 hook.state = HookState::Flying(t);
                             }
                         }
@@ -492,13 +638,19 @@ impl Combat {
                             hook.state = HookState::Flying(t);
                         }
                     }
-                    if t > 0.8 && hook.state == HookState::Flying(t) {
+                    if obstructed(world, from, hook.pos - from)
+                        || (t > 0.8 && hook.state == HookState::Flying(t))
+                    {
                         done.push(k);
                     }
                 }
                 HookState::Reeling(t) => {
                     let (o, tg) = (hook.owner, hook.target.unwrap_or(hook.owner));
                     let to = racers[tg].state.position - racers[o].state.position;
+                    if obstructed(world, racers[o].state.position + Vec3::Y * 0.6, to) {
+                        done.push(k);
+                        continue;
+                    }
                     hook.pos = racers[tg].state.position + Vec3::Y * 0.6;
                     let t = t + dt;
                     let racer = &mut racers[o];
@@ -703,14 +855,19 @@ mod tests {
     }
 
     #[test]
-    fn odds_favor_the_back() {
-        let count = |pos: usize| {
-            (0..1000u32)
-                .filter(|&s| roll_item(pos, 8, s) == ItemKind::PlasmaOrb)
+    fn orb_is_rare_and_exclusive_to_last_in_a_contested_race() {
+        let count = |pos, racers| {
+            (0..10000u32)
+                .filter(|&s| roll_item(pos, racers, s) == ItemKind::PlasmaOrb)
                 .count()
         };
-        assert_eq!(count(1), 0, "the leader never gets the orb");
-        assert!(count(8) > count(4) * 2, "last place gets it far more often");
+        assert_eq!(count(1, 1), 0);
+        for racers in 2..=12 {
+            for place in 1..racers {
+                assert_eq!(count(place, racers), 0);
+            }
+            assert!((700..900).contains(&count(racers, racers)));
+        }
         assert!((0..1000u32).any(|s| roll_item(1, 8, s) == ItemKind::Nailer));
     }
 
@@ -750,6 +907,101 @@ mod tests {
         }
         assert!(r.racers[1].state.spin > 0.0, "target spun out");
         assert!(r.combat.held[0].is_none(), "item used up");
+    }
+
+    #[test]
+    fn scattershot_launches_a_fan_and_registers_its_own_hit() {
+        let t = track();
+        let mut race = duel(14.);
+        race.combat.held[0] = Some(ItemKind::Scattershot);
+        race.fire(0);
+        race.step(t, DriveInput::default(), 1. / 60.);
+        let bolts = &race.combat.nails;
+        assert_eq!(bolts.len(), 5);
+        assert!(bolts[0].vel.angle_between(bolts[4].vel) > 0.25);
+        let hit = (0..24)
+            .flat_map(|_| race.step(t, DriveInput::default(), 1. / 60.))
+            .any(|e| {
+                matches!(
+                    e,
+                    crate::race::RaceEvent::Combat(CombatEvent::Hit {
+                        victim: 1,
+                        item: ItemKind::Scattershot
+                    })
+                )
+            });
+        assert!(hit);
+    }
+
+    #[test]
+    fn shockwave_hits_only_nearby_unobstructed_opponents() {
+        for (gap, wall, expected) in [(6., false, true), (12., false, false), (6., true, false)] {
+            let mut race = duel(gap);
+            let start = race.racers[0].state.position;
+            let end = race.racers[1].state.position;
+            let mid = (start + end) * 0.5;
+            let side = (end - start).cross(Vec3::Y).normalize() * 3.;
+            let up = Vec3::Y * 3.;
+            let world = if wall {
+                TriMesh::new(
+                    vec![
+                        mid - side - up,
+                        mid + side - up,
+                        mid + side + up,
+                        mid - side + up,
+                    ],
+                    vec![[0, 1, 2], [0, 2, 3]],
+                    8.,
+                )
+            } else {
+                TriMesh::new(vec![], vec![], 8.)
+            };
+            race.combat.held[0] = Some(ItemKind::Shockwave);
+            race.fire(0);
+            race.combat.step(
+                &mut race.racers,
+                &[1, 0],
+                &RacingLine::new(track().centerline.clone()),
+                &world,
+                1. / 60.,
+            );
+            assert_eq!(race.racers[1].state.spin > 0., expected);
+            assert_eq!(race.racers[0].state.spin, 0.);
+        }
+    }
+
+    #[test]
+    fn grenade_drops_behind_and_blasts_once_after_three_counts() {
+        let t = track();
+        let mut race = duel(8.);
+        let line = RacingLine::new(t.centerline.clone());
+        race.combat.held[1] = Some(ItemKind::HolyGrenade);
+        race.fire(1);
+        let mut blasts = 0;
+        for tick in 0..190 {
+            let events = race
+                .combat
+                .step(&mut race.racers, &[1, 0], &line, &t.collision, 1. / 60.);
+            if tick == 0 {
+                let pos = race.combat.grenades[0].pos;
+                let owner = &race.racers[1].state;
+                assert!((pos - owner.position).dot(owner.forward()) < -2.);
+                assert!(race.combat.held[1].is_none());
+            }
+            for event in events {
+                if matches!(event, CombatEvent::HolyBlast { .. }) {
+                    assert!((179..=180).contains(&tick));
+                    blasts += 1;
+                }
+            }
+            if tick < 179 {
+                assert_eq!(race.racers[0].state.spin, 0.);
+            }
+        }
+        assert_eq!(blasts, 1);
+        assert!(race.combat.grenades.is_empty());
+        assert!(race.racers[0].state.spin > 0.);
+        assert_eq!(race.racers[1].state.spin, 0.);
     }
 
     #[test]
@@ -881,6 +1133,45 @@ mod tests {
         let v = r.racers[1].state.velocity.length();
         assert!(v > v0 * 0.6, "12 nails left {v} of {v0}");
         let _ = t;
+    }
+
+    #[test]
+    fn bolt_hits_the_first_hull_before_a_wall_in_the_same_tick() {
+        let t = track();
+        let mut race = Race::new(t, 3, true, 3);
+        let origin = Vec3::Y * 2.;
+        for (r, z) in race.racers.iter_mut().zip([0., 6., 3.]) {
+            r.state.position = origin + Vec3::Z * z;
+            r.bot = None;
+        }
+        let wall = TriMesh::new(
+            vec![
+                Vec3::new(-5., 0., 7.),
+                Vec3::new(5., 0., 7.),
+                Vec3::new(0., 8., 7.),
+            ],
+            vec![[0, 1, 2]],
+            8.,
+        );
+        race.combat.nails.push(Nail {
+            item: ItemKind::Scattershot,
+            pos: origin,
+            vel: Vec3::Z * 100.,
+            owner: 0,
+            life: 1.,
+        });
+        let events = race.combat.step(
+            &mut race.racers,
+            &[1, 2, 0],
+            &RacingLine::new(t.centerline.clone()),
+            &wall,
+            0.1,
+        );
+        assert!(events.contains(&CombatEvent::Hit {
+            victim: 2,
+            item: ItemKind::Scattershot
+        }));
+        assert_eq!(race.racers[1].state.spin, 0.);
     }
 
     #[test]
