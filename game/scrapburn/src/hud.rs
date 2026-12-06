@@ -395,8 +395,27 @@ pub struct CircuitHud {
     pub rounds: usize,
 }
 
+/// The sector being driven and the checkpoint that ends it.
+pub struct TrialSector {
+    number: usize,
+    exit: glam::Vec3,
+}
+
+impl TrialSector {
+    pub fn current(track: &crate::track::Track, last_checkpoint: usize) -> Self {
+        let gates = crate::track::split_gates(track.id, track.checkpoints.len());
+        let sector = gates.partition_point(|&gate| gate <= last_checkpoint);
+        let exit = gates.get(sector).copied().unwrap_or(0);
+        Self {
+            number: sector + 1,
+            exit: track.checkpoints[exit].center,
+        }
+    }
+}
+
 /// Race-level HUD data.
 pub struct RaceHud<'a> {
+    pub trial_sector: Option<TrialSector>,
     pub position: usize,
     pub racers: usize,
     /// Seconds before GO (negative after), while the label should show.
@@ -411,18 +430,30 @@ pub struct RaceHud<'a> {
 /// Position, minimap, and countdown.
 pub fn draw_race(o: &mut Overlay, w: f32, h: f32, race: &RaceHud, opts: &HudPrefs) {
     let ui = ui_scale(h, opts.scale);
-    // Position, top left.
-    let pos = ordinal(race.position);
-    let total = format!("/{}", race.racers);
-    text(o, 26.0 * ui, 20.0 * ui, 9.0 * ui, WHITE, &pos);
-    text(
-        o,
-        26.0 * ui + width(&pos, 9.0 * ui) + 6.0 * ui,
-        50.0 * ui,
-        3.0 * ui,
-        DIM,
-        &total,
-    );
+    if let Some(sector) = &race.trial_sector {
+        text(o, 26.0 * ui, 20.0 * ui, 2.2 * ui, DIM, "SECTOR");
+        text(
+            o,
+            26.0 * ui,
+            47.0 * ui,
+            4.2 * ui,
+            WHITE,
+            &format!("{} / 3", sector.number),
+        );
+    } else {
+        // Position, top left.
+        let pos = ordinal(race.position);
+        let total = format!("/{}", race.racers);
+        text(o, 26.0 * ui, 20.0 * ui, 9.0 * ui, WHITE, &pos);
+        text(
+            o,
+            26.0 * ui + width(&pos, 9.0 * ui) + 6.0 * ui,
+            50.0 * ui,
+            3.0 * ui,
+            DIM,
+            &total,
+        );
+    }
 
     // Minimap, bottom left.
     if opts.minimap {
@@ -445,6 +476,28 @@ pub fn draw_race(o: &mut Overlay, w: f32, h: f32, race: &RaceHud, opts: &HudPref
                 3.0 * ui,
                 [0.85, 0.82, 0.78, 0.8],
             );
+        }
+        if let Some(sector) = &race.trial_sector {
+            let (x, y) = mm.project(sector.exit);
+            // A hollow marker stays distinct from the solid kart, which draws over it.
+            let outer = 7.0 * ui;
+            let stroke = 2.5 * ui;
+            for offset in [-outer, outer - stroke] {
+                o.rect(
+                    x - outer,
+                    y + offset,
+                    2.0 * outer,
+                    stroke,
+                    [1.0, 0.84, 0.30, 1.0],
+                );
+                o.rect(
+                    x + offset,
+                    y - outer,
+                    stroke,
+                    2.0 * outer,
+                    [1.0, 0.84, 0.30, 1.0],
+                );
+            }
         }
         for (p, tint, me) in &race.karts {
             let (x, y) = mm.project(*p);
@@ -1133,6 +1186,23 @@ pub fn draw_fps_counter(o: &mut Overlay, w: f32, h: f32, fps: f32, scale: u8) {
 mod tests {
     use super::*;
     use rivet_physics::VehicleParams;
+
+    #[test]
+    fn next_sector_marker_advances_to_the_finish_then_wraps() {
+        use crate::track::{TRACKS, build_track, split_gates};
+        let track = build_track(&TRACKS[0]);
+        let [first, second] = split_gates(track.id, track.checkpoints.len());
+        for (passed, sector, exit) in [
+            (0, 1, first),
+            (first, 2, second),
+            (second, 3, 0),
+            (0, 1, first),
+        ] {
+            let current = TrialSector::current(&track, passed);
+            assert_eq!(current.number, sector);
+            assert_eq!(current.exit, track.checkpoints[exit].center);
+        }
+    }
 
     #[test]
     fn sector_gain_can_close_a_deficit_without_taking_the_lead() {

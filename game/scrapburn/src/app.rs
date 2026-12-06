@@ -3027,6 +3027,8 @@ impl Game {
                 Phase::Racing => None,
             };
             let race_hud = RaceHud {
+                trial_sector: (self.session == Session::Play(Mode::TimeTrial))
+                    .then(|| hud::TrialSector::current(&self.track, r.laps.last_checkpoint())),
                 position: standings
                     .iter()
                     .position(|&i| i == focus)
