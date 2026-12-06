@@ -516,6 +516,7 @@ impl Game {
                         specular: kind.specular,
                         gloss: 24.0,
                         triplanar_scale: 0.2,
+                        surface_layer: None,
                     });
                     prop_meshes.push(Some(mesh));
                 }
@@ -534,6 +535,7 @@ impl Game {
             specular: 0.15,
             gloss: 16.,
             triplanar_scale: 0.25,
+            surface_layer: None,
         });
 
         let trail_layer = layers.len() as u32;
@@ -548,6 +550,7 @@ impl Game {
             specular: 0.27,
             gloss: 32.,
             triplanar_scale: 0.25,
+            surface_layer: None,
         });
         let mut karts = vec![KartGpu::new(
             &ctx.device,
@@ -570,6 +573,7 @@ impl Game {
                         specular: 0.3,
                         gloss: 32.0,
                         triplanar_scale: 0.25,
+                        surface_layer: None,
                     });
                     let mut parts = scrapburn::kart::imported_parts(d, &mesh, tex.as_ref());
                     if design.kind.trail() {
@@ -584,6 +588,20 @@ impl Game {
                         &ctx.device,
                         scrapburn::kart::imported_parts(0, &kart_data, kart_tex.as_ref()),
                     ));
+                }
+            }
+        }
+        if kart_tex.is_some() {
+            match rivet_assets::load_rgba(&assets.join("models/karts/scrapper-surface.png")) {
+                Ok(surface) => {
+                    shading_table[scrapburn::materials::KART_LAYER as usize].surface_layer =
+                        Some(layers.len() as u32);
+                    layers.push(rivet_assets::mip_chain(&rivet_assets::resized(
+                        &surface, size.0, size.1,
+                    )));
+                }
+                Err(e) => {
+                    log::warn!("Scrapper surface map unavailable ({e}); using base-color shading")
                 }
             }
         }
@@ -2475,6 +2493,7 @@ impl Game {
                 mesh: &kart.body,
                 model: *model,
                 joints,
+                visible: true,
                 casts_shadow: true,
                 tint,
             });
@@ -2503,6 +2522,7 @@ impl Game {
                     mesh,
                     model: m,
                     joints: None,
+                    visible: true,
                     casts_shadow: true,
                     tint: [1.0; 3],
                 });
@@ -2519,12 +2539,14 @@ impl Game {
                         mesh: &self.karts[self.race.racers[p].design].ghost,
                         model: Mat4::from_rotation_translation(gr, gp),
                         joints: None,
+                        visible: true,
                         casts_shadow: false,
                         tint: [1.0; 3],
                     });
                 }
             }
             // Scenery: frustum-culled; small props dropped far away; shadows only near the focus.
+            let light_frustum = self.scene.shadow_frustum(fpos);
             let frustum = rivet_render::Frustum::from_view_proj(&(view.proj * view.view));
             if frustum.sphere_visible(self.track.start_lights[1].transform_point3(Vec3::ZERO), 2.) {
                 for (lamp, &model) in self.track.start_lights.iter().enumerate() {
@@ -2537,6 +2559,7 @@ impl Game {
                         mesh: &self.fx_meshes.signal_lens,
                         model,
                         joints: None,
+                        visible: true,
                         casts_shadow: false,
                         tint,
                     });
@@ -2546,8 +2569,15 @@ impl Game {
                 let ore_time = self.race.time as f32;
                 canyon.falling_ore(ore_time, eye, &mut alpha_p);
                 for model in canyon.skips(ore_time) {
-                    if frustum.sphere_visible(model.transform_point3(-Vec3::Y * 2.5), 5.6) {
-                        draws.push(Draw::new(&self.ore_skip, model));
+                    let center = model.transform_point3(-Vec3::Y * 2.5);
+                    let visible = frustum.sphere_visible(center, 5.6);
+                    let casts_shadow = light_frustum.sphere_visible(center, 5.6);
+                    if visible || casts_shadow {
+                        draws.push(Draw {
+                            visible,
+                            casts_shadow,
+                            ..Draw::new(&self.ore_skip, model)
+                        });
                     }
                 }
                 canyon.dust_devil(view.time, eye, &mut alpha_p);
@@ -2557,16 +2587,20 @@ impl Game {
                     continue;
                 };
                 let d = p.pos.distance(fpos);
-                if (p.size < 7.0 && d > 300.0)
-                    || !frustum.sphere_visible(p.pos + Vec3::Y * p.size * 0.4, p.size * 0.7)
-                {
+                let center = p.pos + p.up * p.size * 0.5;
+                let radius = p.size * 0.87;
+                let visible =
+                    (p.size >= 7.0 || d <= 300.0) && frustum.sphere_visible(center, radius);
+                let casts_shadow = light_frustum.sphere_visible(center, radius);
+                if !visible && !casts_shadow {
                     continue;
                 }
                 draws.push(Draw {
                     mesh,
                     model: p.model(),
                     joints: None,
-                    casts_shadow: d < 110.0 + p.size,
+                    visible,
+                    casts_shadow,
                     tint: [1.0; 3],
                 });
             }
@@ -2587,6 +2621,7 @@ impl Game {
                     mesh: &self.fx_meshes.core,
                     model: at * spin,
                     joints: None,
+                    visible: true,
                     casts_shadow: false,
                     tint: [1.0; 3],
                 });
@@ -2594,6 +2629,7 @@ impl Game {
                     mesh: &self.fx_meshes.shell,
                     model: at * Mat4::from_rotation_y(-self.attract_t),
                     joints: None,
+                    visible: true,
                     casts_shadow: true,
                     tint: [1.0; 3],
                 });
@@ -2609,6 +2645,7 @@ impl Game {
                         g.pos,
                     ),
                     joints: None,
+                    visible: true,
                     casts_shadow: true,
                     tint: [1. + flash, 0.90 + flash, 0.70 + flash],
                 });
@@ -2628,6 +2665,7 @@ impl Game {
                     mesh,
                     model: Mat4::from_rotation_translation(rotation, n.pos),
                     joints: None,
+                    visible: true,
                     casts_shadow: false,
                     tint: [1.; 3],
                 });
@@ -2647,6 +2685,7 @@ impl Game {
                             w[0] + d * 0.5,
                         ),
                         joints: None,
+                        visible: true,
                         casts_shadow: false,
                         tint: [1.0; 3],
                     });
@@ -2660,6 +2699,7 @@ impl Game {
                         to,
                     ),
                     joints: None,
+                    visible: true,
                     casts_shadow: true,
                     tint: [1.0; 3],
                 });
@@ -2674,6 +2714,7 @@ impl Game {
                         orb.pos,
                     ),
                     joints: None,
+                    visible: true,
                     casts_shadow: false,
                     tint: [1.0; 3],
                 });
@@ -2685,6 +2726,7 @@ impl Game {
                         orb.pos,
                     ),
                     joints: None,
+                    visible: true,
                     casts_shadow: false,
                     tint: [1.0; 3],
                 });
@@ -2746,6 +2788,12 @@ impl Game {
                 alpha_p.extend_from_slice(b);
             }
         }
+        let camera_z = view.view.row(2).truncate();
+        alpha_p.sort_by(|a, b| {
+            camera_z
+                .dot(Vec3::from_array(a.pos))
+                .total_cmp(&camera_z.dot(Vec3::from_array(b.pos)))
+        });
         let content = FrameContent {
             draws: &draws,
             additive: &additive,

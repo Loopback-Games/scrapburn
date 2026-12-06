@@ -81,6 +81,15 @@ fn triplanar(layer: i32, world: vec3<f32>, n: vec3<f32>, scale: f32, dwdx: vec3<
     return x * w.x + y * w.y + z * w.z;
 }
 
+fn atmospheric_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    let d = length(g.eye.xyz - world);
+    let height_term = exp(-max(world.y, 0.0) * g.fog_params.x);
+    let fog_amount = 1.0 - exp(-g.fog.a * d * height_term);
+    let toward_sun = pow(max(dot(normalize(world - g.eye.xyz), -g.sun_dir.xyz), 0.0), 8.0);
+    let fog_color = mix(g.fog.rgb, g.fog.rgb + g.sun_color.rgb * 0.2, toward_sun);
+    return mix(color, fog_color, fog_amount);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var n = normalize(in.normal);
@@ -120,11 +129,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ty = cross(n, dwdx);
     let det = dot(dwdx, tx);
     let gradient = (tx * dpdx(height) + ty * dpdy(height)) * sign(det) / max(abs(det), 0.000001);
-    n = normalize(n - gradient * min(0.034, 0.26 / max(length(gradient), 0.001)));
+    let mp = mats.m[la];
+    var spec_tint = vec3<f32>(mp.x);
+    var gloss = mp.y;
+    var diffuse = 1.0;
+    if (mp.w > 0.0 && (flags & FLAG_UNTEXTURED) == 0u) {
+        let surface = textureSampleGrad(materials, samp, in.uv, i32(mp.w) - 1, duvdx, duvdy);
+        let xy = surface.rg * 2.0 - 1.0;
+        let uv_det = duvdx.x * duvdy.y - duvdx.y * duvdy.x;
+        let raw_t = (dwdx * duvdy.y - dwdy * duvdx.y) * sign(uv_det);
+        let tangent = raw_t - n * dot(n, raw_t);
+        if (dot(tangent, tangent) > 1e-14 && abs(uv_det) > 1e-12) {
+            let t = normalize(tangent);
+            let raw_b = (dwdy * duvdx.x - dwdx * duvdy.x) * sign(uv_det);
+            let b = cross(n, t) * sign(dot(cross(n, t), raw_b));
+            n = normalize(t * xy.x + b * xy.y + n * sqrt(max(0.001, 1.0 - dot(xy, xy))));
+        }
+        gloss = mix(96.0, 5.0, surface.b);
+        spec_tint = mix(vec3<f32>(0.12), albedo * in.color.rgb, surface.a) * (1.0 - 0.65 * surface.b);
+        diffuse = 1.0 - 0.70 * surface.a;
+    } else {
+        n = normalize(n - gradient * min(0.034, 0.26 / max(length(gradient), 0.001)));
+    }
     albedo = albedo * in.color.rgb;
     if ((flags & FLAG_EMISSIVE) != 0u) {
         // Self-lit (boost pads, lights): bright enough to feed the bloom.
-        return vec4<f32>(albedo * 6.0, 1.0);
+        return vec4<f32>(atmospheric_fog(albedo * 6.0, in.world), 1.0);
     }
 
     let l = -g.sun_dir.xyz;
@@ -132,22 +162,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sh = shadow_factor(in.light_pos, n);
     let v = normalize(g.eye.xyz - in.world);
     let h = normalize(l + v);
-    let mp = mats.m[la];
-    let spec = mp.x * pow(max(dot(n, h), 0.0), mp.y) * ndl;
+    let spec = spec_tint * pow(max(dot(n, h), 0.0), gloss) * ndl;
     let sky_ambient = mix(g.sky_horizon.rgb, g.sky_zenith.rgb, 0.5);
     let hemi = mix(g.ambient_ground.rgb, sky_ambient, n.y * 0.5 + 0.5);
-    var color = albedo * (g.sun_color.rgb * ndl * sh + hemi) + g.sun_color.rgb * spec * sh;
+    var color = albedo * diffuse * (g.sun_color.rgb * ndl * sh + hemi) + g.sun_color.rgb * spec * sh;
 
     let grazing = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0);
     let reflection = mix(g.sky_horizon.rgb, g.sky_zenith.rgb, clamp(reflect(-v, n).y, 0.0, 1.0));
-    color += reflection * mp.x * grazing * 0.8;
+    color += reflection * spec_tint * grazing * 0.8;
 
-    let d = length(g.eye.xyz - in.world);
-    let height_term = exp(-max(in.world.y, 0.0) * g.fog_params.x);
-    let fog_amount = 1.0 - exp(-g.fog.a * d * height_term);
-    let toward_sun = pow(max(dot(-v, l), 0.0), 8.0);
-    let fog_color = mix(g.fog.rgb, g.fog.rgb + g.sun_color.rgb * 0.2, toward_sun);
-    color = mix(color, fog_color, fog_amount);
+    color = atmospheric_fog(color, in.world);
     return vec4<f32>(color, 1.0);
 }
 
@@ -252,18 +276,30 @@ fn particle_fog(world: vec3<f32>) -> f32 {
     return exp(-g.fog.a * d);
 }
 
+@group(1) @binding(1) var scene_depth: texture_depth_2d;
+
+// Inverse projection recovers the view-space distance of the opaque surface.
+fn soft_intersection(pixel: vec4<f32>) -> f32 {
+    let z = textureLoad(scene_depth, vec2<i32>(pixel.xy), 0);
+    let uv = pixel.xy / vec2<f32>(textureDimensions(scene_depth));
+    let ndc = uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    let surface = g.inv_view_proj * vec4<f32>(ndc, z, 1.0);
+    let gap = 1.0 / max(surface.w, 1e-7) - 1.0 / pixel.w;
+    return smoothstep(0.0, 0.55, gap);
+}
+
 @fragment
 fn fs_particle_add(in: ParticleOut) -> @location(0) vec4<f32> {
     let r2 = dot(in.local, in.local);
     let a = clamp(1.0 - r2, 0.0, 1.0);
-    let glow = a * a * in.color.a * particle_fog(in.world);
+    let glow = a * a * in.color.a * particle_fog(in.world) * soft_intersection(in.clip);
     return vec4<f32>(in.color.rgb * glow, 0.0);
 }
 
 @fragment
 fn fs_particle_alpha(in: ParticleOut) -> @location(0) vec4<f32> {
     let r2 = dot(in.local, in.local);
-    let a = smoothstep(1.0, 0.2, r2) * in.color.a;
+    let a = (1.0 - smoothstep(0.2, 1.0, r2)) * in.color.a * soft_intersection(in.clip);
     let lit = in.color.rgb * (0.55 + 0.45 * max(-g.sun_dir.y, 0.0));
     let f = particle_fog(in.world);
     return vec4<f32>(mix(g.fog.rgb, lit, f), a);

@@ -61,6 +61,7 @@ pub fn shading() -> [MaterialShading; Layer::COUNT + 1] {
         specular,
         gloss,
         triplanar_scale,
+        surface_layer: None,
     };
     [
         m(0.18, 28.0, 0.15), // asphalt: slight sheen

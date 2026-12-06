@@ -42,7 +42,7 @@ fn bar_color(ms: f32) -> [f32; 4] {
     }
 }
 
-/// Draws the graph panel with its top-left corner at `(x, y)`.
+/// Draws the graph at y, keeping its right edge at x + GRAPH_W as labels expand.
 pub fn draw_frame_graph(
     overlay: &mut Overlay,
     stats: &FrameStats,
@@ -53,32 +53,33 @@ pub fn draw_frame_graph(
     let samples: Vec<FrameSample> = stats.samples().collect();
     let summary = stats.summary();
     let last_gpu = samples.iter().rev().find_map(|s| s.gpu_ms);
-    let text_scale = 2.0;
+    let cpu_now = samples.last().map_or(0.0, |s| s.cpu_ms);
+    let stats = stats_line(cpu_now, last_gpu, summary.fps, summary.p99_ms);
+    let right = (x + GRAPH_W).max(1.0);
+    let text_width = crate::font::text_width(adapter_name, 1.0)
+        .max(crate::font::text_width(&stats, 1.0))
+        .max(1.);
+    let width = (text_width * 1.5).max(GRAPH_W).min(right);
+    let left = right - width;
+    let text_scale = (width / text_width).min(1.5);
     overlay.rect(
-        x - 6.0,
+        left - 6.0,
         y - 6.0,
-        GRAPH_W + 12.0,
+        width + 12.0,
         GRAPH_H + 50.0,
         [0.0, 0.0, 0.0, 0.55],
     );
-    overlay.text(x, y, text_scale, [1.0; 4], adapter_name);
-    let cpu_now = samples.last().map_or(0.0, |s| s.cpu_ms);
-    overlay.text(
-        x,
-        y + 18.0,
-        text_scale,
-        [1.0; 4],
-        &stats_line(cpu_now, last_gpu, summary.fps, summary.p99_ms),
-    );
+    overlay.text(left, y, text_scale, [1.0; 4], adapter_name);
+    overlay.text(left, y + 18.0, text_scale, [1.0; 4], &stats);
     let gy = y + 38.0;
     let base = gy + GRAPH_H;
-    let bar_w = GRAPH_W / stats_capacity_hint(samples.len());
+    let bar_w = width / stats_capacity_hint(samples.len());
     for (i, (s, (cpu_h, gpu_h))) in samples
         .iter()
         .zip(bar_heights(&samples, GRAPH_MAX_MS, GRAPH_H))
         .enumerate()
     {
-        let bx = x + i as f32 * bar_w;
+        let bx = left + i as f32 * bar_w;
         overlay.rect(bx, base - cpu_h, bar_w.max(1.0), cpu_h, bar_color(s.cpu_ms));
         if let Some(g) = gpu_h {
             overlay.rect(bx, base - g, bar_w.max(1.0), 1.5, GPU);
@@ -86,7 +87,7 @@ pub fn draw_frame_graph(
     }
     for (ms, color) in [(16.7, AMBER), (8.3, GREEN)] {
         let ly = base - ms / GRAPH_MAX_MS * GRAPH_H;
-        overlay.rect(x, ly, GRAPH_W, 1.0, [color[0], color[1], color[2], 0.6]);
+        overlay.rect(left, ly, width, 1.0, [color[0], color[1], color[2], 0.6]);
     }
 }
 
