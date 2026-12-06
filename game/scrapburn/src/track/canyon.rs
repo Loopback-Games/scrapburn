@@ -18,6 +18,7 @@ pub(super) const CUT_END: f32 = 0.431;
 const REFINERY: f32 = 0.402;
 const UNLOAD_X: f32 = -12.0;
 const FALL_TIME: f32 = 1.35;
+const SPILL_RADIUS: f32 = 3.4;
 
 fn trolley_x(time: f32) -> f32 {
     (time * 0.145).cos() * (SPAN - 1.5)
@@ -428,15 +429,38 @@ impl Canyon {
     /// Loose ore costs speed only at the discharge point after the load reaches the lane.
     pub fn spill_drag(&self, p: Vec3, time: f32) -> f32 {
         let d = p - self.unload;
-        if d.y.abs() > 3.0 || d.x * d.x + d.z * d.z > 3.4_f32.powi(2) {
+        let radius_sq = d.x * d.x + d.z * d.z;
+        if d.y.abs() > 3.0 || radius_sq >= SPILL_RADIUS * SPILL_RADIUS {
             return 0.0;
         }
-        3.8 * tipping(trolley_x(time - FALL_TIME))
+        // A kart clipping the scattered fringe keeps more speed than one in the falling stream.
+        let density = ((SPILL_RADIUS - radius_sq.sqrt()) / 1.6).clamp(0.0, 1.0);
+        3.8 * density * tipping(trolley_x(time - FALL_TIME))
     }
 
     pub fn falling_ore(&self, time: f32, eye: Vec3, particles: &mut Vec<ParticleInstance>) {
         if eye.distance_squared(self.unload) > 230.0_f32.powi(2) {
             return;
+        }
+        // Ground-level dust follows the arriving load and marks the affected width.
+        let impact = tipping(trolley_x(time - FALL_TIME));
+        if impact > 0.0 {
+            for i in 0..12 {
+                let progress = (time * 1.8 + i as f32 / 12.0).fract();
+                let angle = i as f32 * 2.4;
+                let radius = SPILL_RADIUS * progress;
+                let pos = self.unload
+                    + Vec3::new(
+                        radius * angle.cos(),
+                        0.35 + progress * 0.5,
+                        radius * angle.sin(),
+                    );
+                particles.push(ParticleInstance {
+                    pos: pos.to_array(),
+                    size: 1.0 + progress * 1.5,
+                    color: [0.72, 0.46, 0.24, 0.60 * (1.0 - progress) * impact],
+                });
+            }
         }
         for i in 0..42 {
             let age = (i as f32 / 42.0 + time / FALL_TIME).fract();
@@ -521,6 +545,13 @@ mod tests {
         let length = |points: &[Vec3]| points.windows(2).map(|w| w[0].distance(w[1])).sum::<f32>();
         assert!(length(&inside) + 2.0 < length(&track.centerline[start..end]));
         let impact = (UNLOAD_X / (SPAN - 1.5)).acos() / 0.145 + FALL_TIME;
+        let core = canyon.spill_drag(canyon.unload, impact);
+        let fringe = canyon.spill_drag(canyon.unload + Vec3::X * 3.0, impact);
+        assert!(fringe > 0.0 && fringe < core * 0.5);
+        assert_eq!(
+            canyon.spill_drag(canyon.unload + Vec3::X * (SPILL_RADIUS + 0.01), impact),
+            0.0
+        );
         assert!(inside.iter().any(|&p| canyon.spill_drag(p, impact) > 3.0));
         assert!(inside.iter().all(|&p| canyon.spill_drag(p, 0.0) == 0.0));
         assert!(
