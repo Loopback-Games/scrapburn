@@ -366,6 +366,8 @@ struct Game {
     stats: FrameStats,
     last_frame: Instant,
     minimized: bool,
+    #[cfg(target_os = "linux")]
+    idle: crate::idle::IdleInhibitor,
     bench: Option<Bench>,
     screenshot: Option<std::path::PathBuf>,
     steer: SteerRamp,
@@ -747,6 +749,8 @@ impl Game {
             stats: FrameStats::new(240),
             last_frame: Instant::now(),
             minimized: false,
+            #[cfg(target_os = "linux")]
+            idle: Default::default(),
             bench: args.bench.map(Bench::new),
             screenshot: args.screenshot.clone(),
             steer: SteerRamp::default(),
@@ -2036,6 +2040,14 @@ impl Game {
                 preview,
             );
         }
+        #[cfg(target_os = "linux")]
+        self.idle.set_active(
+            self.bench.is_none()
+                && !self.minimized
+                && self.window.has_focus()
+                && matches!(self.session, Session::Play(_))
+                && self.menu.screen == Screen::Playing,
+        );
         if !self.minimized {
             self.render(frame_dt as f32, simulate);
         }
@@ -3262,6 +3274,8 @@ impl ApplicationHandler for App {
                 game.scene.resize(&game.ctx.device, game.ctx.size());
             }
             WindowEvent::Focused(false) => {
+                #[cfg(target_os = "linux")]
+                game.idle.set_active(false);
                 game.keys.clear();
                 if game.menu.screen == Screen::Playing && game.bench.is_none() {
                     game.menu.go(Screen::Paused);
