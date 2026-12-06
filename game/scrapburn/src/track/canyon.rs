@@ -20,6 +20,14 @@ const UNLOAD_X: f32 = -12.0;
 const FALL_TIME: f32 = 1.35;
 const SPILL_RADIUS: f32 = 3.4;
 
+// Wheel tracks leave the main lane before the cut opens and rejoin after the bend.
+pub(super) const RUT_LEAD: f32 = 0.008;
+
+pub(super) fn rut_offset(at: f32) -> f32 {
+    let t = (((at - CUT_START).min(CUT_END - at) + RUT_LEAD) / (3.4 * RUT_LEAD)).clamp(0.0, 1.0);
+    3.0 + 8.0 * t * t * (3.0 - 2.0 * t)
+}
+
 fn trolley_x(time: f32) -> f32 {
     (time * 0.145).cos() * (SPAN - 1.5)
 }
@@ -541,6 +549,21 @@ mod tests {
                 "inside cut at {i}"
             );
             inside.push(p);
+        }
+        // From the approach through the merge, both visible wheel tracks have road grip.
+        let lo = ((CUT_START - RUT_LEAD) * n as f32) as usize;
+        let hi = ((CUT_END + RUT_LEAD) * n as f32).ceil() as usize;
+        for i in lo..=hi {
+            let c = track.centerline[i];
+            let right = (track.centerline[i + 1] - c).cross(Vec3::Y).normalize();
+            for wheel in [-0.85, 0.85] {
+                let offset = rut_offset(i as f32 / n as f32) + wheel;
+                assert_eq!(
+                    hit(c + right * offset).surface,
+                    rivet_physics::Surface::Road,
+                    "rut at {i}"
+                );
+            }
         }
         let length = |points: &[Vec3]| points.windows(2).map(|w| w[0].distance(w[1])).sum::<f32>();
         assert!(length(&inside) + 2.0 < length(&track.centerline[start..end]));

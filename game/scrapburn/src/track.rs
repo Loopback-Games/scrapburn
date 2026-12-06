@@ -1610,6 +1610,40 @@ pub fn build_track(def: &TrackDef) -> Track {
         let (c, _, r, up) = frames[sample % n];
         c + r * across + up * lift
     };
+    if def.id == TrackId::Dustbowl {
+        let start = ((canyon::CUT_START - canyon::RUT_LEAD) * n as f32) as usize;
+        let end = ((canyon::CUT_END + canyon::RUT_LEAD) * n as f32).ceil() as usize;
+        let rut = |i: usize, wheel: f32, side: f32| {
+            let fade = ((i - start).min(end - i) as f32 / 4.0).clamp(0.12, 1.0);
+            let across = canyon::rut_offset(i as f32 / n as f32) + wheel + side * 0.29 * fade;
+            let mut p = deck(i, across, 0.0);
+            // The sand shoulder slopes away from the banked road.
+            let shoulder = ((across - ROAD_HALF_WIDTH) / SAND_SHOULDER_WIDTH).clamp(0.0, 1.0);
+            if shoulder > 0.0 {
+                let edge_y = deck(i, ROAD_HALF_WIDTH, 0.0).y;
+                p.y = edge_y + shoulder * (terrain::FLAT_Y - 0.05 - edge_y);
+            }
+            p + Vec3::Y * 0.035
+        };
+        let dirt = material(Layer::Dirt as u32, Layer::Dirt as u32, 0);
+        for i in start..end {
+            for wheel in [-0.85, 0.85] {
+                let v = [
+                    rut(i, wheel, -1.0),
+                    rut(i, wheel, 1.0),
+                    rut(i + 1, wheel, 1.0),
+                    rut(i + 1, wheel, -1.0),
+                ];
+                quad(
+                    &mut road,
+                    v,
+                    v.map(|p| [p.x / road_tex, p.z / road_tex]),
+                    [0.42, 0.31, 0.21, 0.0],
+                    dirt,
+                );
+            }
+        }
+    }
     // Open-backed grid boxes follow the bank at both ends of each stall.
     let paint = material(0, 0, UNTEXTURED);
     for seat in 0..crate::netplay::MAX_RACERS {
