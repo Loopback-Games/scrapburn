@@ -2031,7 +2031,7 @@ impl Game {
         };
         let p = self.focus();
         let r = &self.race.racers[p];
-        let lap_t = (self.race.time - r.laps.lap_start()) as f32;
+        let lap_t = self.race.time - r.laps.lap_start();
         if self.race.phase != Phase::Racing {
             return;
         }
@@ -2048,7 +2048,8 @@ impl Game {
                     let fraction =
                         scrapburn::laps::crossing_fraction(&cp, r.prev.position, r.state.position)
                             .unwrap_or(1.0);
-                    let t = f64::from(lap_t) - TICK_DT * f64::from(1.0 - fraction);
+                    let t = lap_t - TICK_DT * f64::from(1.0 - fraction);
+                    self.recorder.record_gate(i, passed, t);
                     (
                         i + 1,
                         t,
@@ -2083,7 +2084,7 @@ impl Game {
             }
         }
         self.recorder
-            .record(lap_t, r.state.position, r.state.rotation);
+            .record(lap_t as f32, r.state.position, r.state.rotation);
     }
 
     /// Vibrates the gamepad for a hit on the player's kart. Never in benchmarks or attract.
