@@ -40,6 +40,23 @@ impl Ghost {
         Some((pos, rot))
     }
 
+    /// Reconstruct the reference split from existing ghost files, in checkpoint order.
+    pub fn split_time(&self, checkpoints: &[crate::track::Checkpoint], gate: usize) -> Option<f64> {
+        let mut next = 1;
+        for pair in self.samples.windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            if let Some(f) =
+                crate::laps::crossing_fraction(checkpoints.get(next)?, a.pos.into(), b.pos.into())
+            {
+                if next == gate {
+                    return Some(f64::from(a.t + f * (b.t - a.t)));
+                }
+                next += 1;
+            }
+        }
+        None
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(20 + self.samples.len() * SAMPLE_BYTES);
         out.extend(MAGIC);
@@ -206,6 +223,25 @@ pub fn save(path: &Path, g: &Ghost) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use glam::{Quat, Vec3};
+
+    #[test]
+    fn saved_ghost_interpolates_ordered_splits_on_every_track() {
+        use crate::track::{TRACKS, build_track, split_gates};
+        for def in &TRACKS {
+            let track = build_track(def);
+            let mut recorder = GhostRecorder::default();
+            for (i, cp) in track.checkpoints.iter().enumerate().skip(1) {
+                let t = i as f32;
+                recorder.record(t - 0.125, cp.center - cp.forward, Quat::IDENTITY);
+                recorder.record(t + 0.125, cp.center + cp.forward, Quat::IDENTITY);
+            }
+            let ghost = Ghost::decode(&recorder.finish(100.0).encode()).unwrap();
+            for gate in split_gates(def.id, track.checkpoints.len()) {
+                let t = ghost.split_time(&track.checkpoints, gate).unwrap();
+                assert!((t - gate as f64).abs() < 0.001);
+            }
+        }
+    }
 
     #[test]
     fn write_atomic_creates_dirs_and_replaces() {

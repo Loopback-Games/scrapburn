@@ -384,6 +384,16 @@ pub struct Checkpoint {
     pub line: usize,
 }
 
+/// The finish is the third split. Dustbowl times the refinery exit and the canyon gate.
+pub fn split_gates(id: TrackId, count: usize) -> [usize; 2] {
+    let fractions = if id == TrackId::Dustbowl {
+        [0.44, 0.83]
+    } else {
+        [0.333, 0.667]
+    };
+    fractions.map(|f| (count as f32 * f).round() as usize)
+}
+
 pub struct Track {
     pub canyon: Option<canyon::Canyon>,
     pub id: TrackId,
@@ -1978,7 +1988,7 @@ pub fn build_track(def: &TrackDef) -> Track {
     }
 
     let every = (CHECKPOINT_SPACING / SAMPLE_SPACING).round() as usize;
-    let checkpoints = (0..n)
+    let checkpoints: Vec<_> = (0..n)
         .step_by(every)
         .map(|i| Checkpoint {
             line: i,
@@ -1987,6 +1997,23 @@ pub fn build_track(def: &TrackDef) -> Track {
             half_width: TRACK_BAND,
         })
         .collect();
+
+    for gate in split_gates(def.id, checkpoints.len()) {
+        let i = checkpoints[gate].line;
+        for lane in -4..4 {
+            let x = lane as f32 * ROAD_HALF_WIDTH / 4.0;
+            let y = x + ROAD_HALF_WIDTH / 6.0;
+            let mark = |offset| deck(i, offset, 0.035);
+            let back = |offset| mark(offset).lerp(deck(i - 1, offset, 0.035), 0.30);
+            quad(
+                &mut road,
+                [back(x), back(y), mark(y), mark(x)],
+                [[0.; 2]; 4],
+                [0.96, 0.77, 0.30, 0.0],
+                paint,
+            );
+        }
+    }
 
     let (sp, sf, _, _) = frames[n - 2];
     let spawn = (sp, sf.x.atan2(sf.z));

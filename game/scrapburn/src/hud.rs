@@ -60,7 +60,8 @@ fn width(s: &str, scale: f32) -> f32 {
     rivet_render::label_width(s, scale)
 }
 
-pub struct HudInfo {
+pub struct HudInfo<'a> {
+    pub split: Option<&'a str>,
     pub lap: u32,
     /// Shown as "LAP n/total" in a race.
     pub total_laps: Option<u32>,
@@ -77,7 +78,7 @@ pub fn draw(
     h: f32,
     kart: &VehicleState,
     params: &VehicleParams,
-    info: &HudInfo,
+    info: &HudInfo<'_>,
     opts: &HudPrefs,
 ) {
     let ui = ui_scale(h, opts.scale);
@@ -127,6 +128,19 @@ pub fn draw(
         DIM,
         &sub,
     );
+
+    if let Some(split) = info.split {
+        let scale = 2.2 * ui;
+        let x = (w - width(split, scale)) * 0.5;
+        o.rect(
+            x - 8.0 * ui,
+            128.0 * ui,
+            width(split, scale) + 16.0 * ui,
+            26.0 * ui,
+            PANEL,
+        );
+        text(o, x, 132.0 * ui, scale, WHITE, split);
+    }
 
     // Speed, bottom right: big number plus a segmented bar.
     if opts.speedometer {

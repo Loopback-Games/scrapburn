@@ -378,6 +378,8 @@ struct Game {
     ghost_file: Option<std::path::PathBuf>,
     best_ghost: BestGhost,
     recorder: GhostRecorder,
+    previous_checkpoint: usize,
+    split_notice: Option<(f64, String)>,
     /// Wall time for the attract camera.
     attract_t: f32,
     audio: Option<rivet_audio::Audio>,
@@ -737,6 +739,8 @@ impl Game {
             ghost_file,
             best_ghost,
             recorder: GhostRecorder::default(),
+            previous_checkpoint: 0,
+            split_notice: None,
             attract_t: 0.0,
             audio,
             sound: SoundDirector::default(),
@@ -937,6 +941,8 @@ impl Game {
         self.haptic_watch.reset();
         self.fit_race_buffers();
         self.recorder = GhostRecorder::default();
+        self.previous_checkpoint = 0;
+        self.split_notice = None;
         self.knockout = None;
         self.camera.reset();
         let mut menu = MenuState::new(if matches!(session, Session::Attract) {
@@ -2022,9 +2028,39 @@ impl Game {
         };
         let r = &self.race.racers[p];
         let lap_t = (self.race.time - r.laps.lap_start()) as f32;
-        if matches!(self.race.phase, Phase::Racing) {
-            self.recorder
-                .record(lap_t, r.state.position, r.state.rotation);
+        if self.race.phase != Phase::Racing {
+            return;
+        }
+        let passed = r.laps.last_checkpoint();
+        if passed != self.previous_checkpoint {
+            self.previous_checkpoint = passed;
+            let gates = scrapburn::track::split_gates(self.track.id, self.track.checkpoints.len());
+            let ghost = self.best_ghost.ghost();
+            let split = if passed == 0 {
+                r.last_lap.map(|t| (3, t, ghost.map(|g| g.lap_time)))
+            } else {
+                gates.iter().position(|&gate| gate == passed).map(|i| {
+                    let cp = self.track.checkpoints[passed];
+                    let fraction =
+                        scrapburn::laps::crossing_fraction(&cp, r.prev.position, r.state.position)
+                            .unwrap_or(1.0);
+                    let t = f64::from(lap_t) - TICK_DT * f64::from(1.0 - fraction);
+                    (
+                        i + 1,
+                        t,
+                        ghost.and_then(|g| g.split_time(&self.track.checkpoints, passed)),
+                    )
+                })
+            };
+            if let Some((sector, elapsed, reference)) = split {
+                let label = match reference {
+                    Some(t) if (elapsed - t).abs() < 0.005 => "EVEN".to_owned(),
+                    Some(t) if elapsed < t => format!("{:.2} S AHEAD", t - elapsed),
+                    Some(t) => format!("{:.2} S BEHIND", elapsed - t),
+                    None => hud::fmt_time(elapsed),
+                };
+                self.split_notice = Some((self.race.time, format!("S{sector}   {label}")));
+            }
         }
         for e in events {
             if let RaceEvent::Lap { racer, time, .. } = *e
@@ -2043,6 +2079,8 @@ impl Game {
                 }
             }
         }
+        self.recorder
+            .record(lap_t, r.state.position, r.state.rotation);
     }
 
     /// Vibrates the gamepad for a hit on the player's kart. Never in benchmarks or attract.
@@ -2867,11 +2905,12 @@ impl Game {
                     racers: race.racers.len(),
                     lap: r.laps.laps() + 1,
                     laps: (in_race && !race.elimination).then_some(race.laps_to_win),
-                    best: r.best_lap.or(self
+                    best: self
                         .best_ghost
                         .ghost()
                         .map(|g| g.lap_time)
-                        .filter(|_| !in_race)),
+                        .filter(|_| !in_race)
+                        .or(r.best_lap),
                     track_name: self.track.name,
                     track: TRACKS
                         .iter()
@@ -2965,11 +3004,17 @@ impl Game {
                 total_laps: (in_race && !race.elimination).then_some(race.laps_to_win),
                 lap_time: race.time - r.laps.lap_start(),
                 last: r.last_lap,
-                best: r.best_lap.or(self
+                best: self
                     .best_ghost
                     .ghost()
                     .map(|g| g.lap_time)
-                    .filter(|_| !in_race)),
+                    .filter(|_| !in_race)
+                    .or(r.best_lap),
+                split: self
+                    .split_notice
+                    .as_ref()
+                    .filter(|(at, _)| race.time - at < 3.0)
+                    .map(|(_, text)| text.as_str()),
                 ghost: !in_race && self.best_ghost.ghost().is_some(),
             };
             let hud_prefs = self.settings.prefs.hud;
