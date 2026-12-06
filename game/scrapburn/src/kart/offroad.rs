@@ -436,13 +436,63 @@ impl TrailModel {
         }
         let silencer = vec3(width + 0.045, 0.39, -0.51);
         chassis_tube(body, vec3(width, 0.04, 0.17), silencer, 0.040, STEEL);
-        chassis_tube(
-            body,
-            silencer,
-            vec3(width + 0.045, 0.47, -0.87),
-            0.074,
-            STEEL,
-        );
+        let outlet = vec3(width + 0.045, 0.47, -0.87);
+        let pipe = (outlet - silencer).normalize();
+        chassis_tube(body, silencer, outlet, 0.074, STEEL);
+        for fraction in [0.18, 0.79] {
+            let strap = silencer.lerp(outlet, fraction);
+            chassis_tube(body, strap, strap + pipe * 0.026, 0.081, GRAPHITE);
+            panel(body, strap + Vec3::X * 0.082, Vec3::splat(0.012), 0., STEEL);
+        }
+        chassis_tube(body, outlet, outlet + pipe * 0.06, 0.046, GRAPHITE);
+        // The rear rack bridges the quad's fenders. A bike carries a
+        // narrower subframe, with a coil-over and a left-side chain run.
+        if quad {
+            for x in [-0.34, 0.34] {
+                for z in [-0.94, -0.66] {
+                    chassis_tube(body, vec3(x, 0.32, z), vec3(x, 0.66, z), 0.024, GRAPHITE);
+                }
+                chassis_tube(
+                    body,
+                    vec3(x, 0.66, -1.04),
+                    vec3(x, 0.66, -0.61),
+                    0.028,
+                    GRAPHITE,
+                );
+            }
+            for z in [-1.04, -0.90, -0.76, -0.61] {
+                chassis_tube(
+                    body,
+                    vec3(-0.34, 0.66, z),
+                    vec3(0.34, 0.66, z),
+                    0.023,
+                    STEEL,
+                );
+            }
+        } else {
+            shock(body, vec3(0., 0.01, -0.46), vec3(0., 0.43, -0.29), paint);
+            let hub = vec3(-0.104, radius - GROUND_OFFSET, -axle);
+            let drive = vec3(-0.15, 0.055, -0.13);
+            for side in [-1., 1.] {
+                chassis_tube(
+                    body,
+                    hub + Vec3::Y * side * 0.10,
+                    drive + Vec3::Y * side * 0.055,
+                    0.013,
+                    GRAPHITE,
+                );
+            }
+            for i in 0..16 {
+                let rim = |k: usize| {
+                    let (y, z) = (TAU * k as f32 / 16.).sin_cos();
+                    hub + vec3(0., y, z) * 0.10
+                };
+                chassis_tube(body, rim(i), rim(i + 1), 0.014, STEEL);
+                if i % 4 == 0 {
+                    chassis_tube(body, hub, rim(i), 0.015, GRAPHITE);
+                }
+            }
+        }
         if quad {
             for side in [-1., 1.] {
                 let housing = vec3(0.22 * side, 0.43, 0.82);

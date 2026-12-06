@@ -21,6 +21,24 @@ pub struct LapTracker {
 /// Checkpoint planes are only valid this far above/below their center.
 const VERTICAL_TOLERANCE: f32 = 12.0;
 
+/// Fraction of a motion segment at its forward crossing inside the gate.
+pub fn crossing_fraction(cp: &Checkpoint, prev: Vec3, pos: Vec3) -> Option<f32> {
+    let a = (prev - cp.center).dot(cp.forward);
+    let b = (pos - cp.center).dot(cp.forward);
+    if !(a < 0.0 && b >= 0.0) {
+        return None;
+    }
+    let t = a / (a - b);
+    let hit = prev.lerp(pos, t) - cp.center;
+    let lateral = hit - cp.forward * hit.dot(cp.forward);
+    if lateral.y.abs() > VERTICAL_TOLERANCE
+        || (lateral - Vec3::Y * lateral.y).length() > cp.half_width
+    {
+        return None;
+    }
+    Some(t)
+}
+
 impl LapTracker {
     pub fn new(checkpoint_count: usize) -> Self {
         assert!(
@@ -126,19 +144,7 @@ impl LapTracker {
         now: f64,
     ) -> Option<LapEvent> {
         let cp = &checkpoints[self.next];
-        let a = (prev - cp.center).dot(cp.forward);
-        let b = (pos - cp.center).dot(cp.forward);
-        if !(a < 0.0 && b >= 0.0) {
-            return None;
-        }
-        let t = a / (a - b);
-        let hit = prev.lerp(pos, t) - cp.center;
-        let lateral = hit - cp.forward * hit.dot(cp.forward);
-        if lateral.y.abs() > VERTICAL_TOLERANCE
-            || (lateral - Vec3::Y * lateral.y).length() > cp.half_width
-        {
-            return None;
-        }
+        crossing_fraction(cp, prev, pos)?;
         let crossed = self.next;
         self.next = (self.next + 1) % self.count;
         if crossed == 0 {

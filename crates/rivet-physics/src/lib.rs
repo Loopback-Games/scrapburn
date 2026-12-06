@@ -6,6 +6,6 @@ pub mod vehicle;
 
 pub use trimesh::{Contact, RayHit, Surface, TriMesh};
 pub use vehicle::{
-    BoostTier, DriftState, DriveInput, VehicleParams, VehicleState, collide_karts, step,
-    step_graded,
+    BodyContact, BoostTier, DriftState, DriveInput, VehicleParams, VehicleState, collide_chassis,
+    collide_karts, step, step_graded,
 };

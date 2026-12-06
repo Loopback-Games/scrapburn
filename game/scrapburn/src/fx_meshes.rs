@@ -46,6 +46,17 @@ pub fn plasma_halo() -> MeshData {
     let ion = [0.42, 1.0, 0.18, 0.0];
     let mut halo = hoop(0.95, 0.048, Quat::from_rotation_x(0.8), ion);
     halo.append(&hoop(0.82, 0.035, Quat::from_rotation_z(1.0), ion));
+    // Bright magnetic poles rotate with the field cage.
+    for sign in [-1., 1.] {
+        bar(
+            &mut halo,
+            Vec3::Y * sign * 0.55,
+            Vec3::Y * sign * 0.78,
+            0.11,
+            ion,
+            EMISSIVE,
+        );
+    }
     halo
 }
 
@@ -85,6 +96,29 @@ fn bar(mesh: &mut MeshData, a: Vec3, b: Vec3, radius: f32, color: [f32; 4], flag
     mesh.append(&piece);
 }
 
+pub fn holy_grenade() -> MeshData {
+    let gold = [1., 0.72, 0.16, 0.];
+    let mut mesh = sphere(2, [0.85, 0.74, 0.55, 0.], 0);
+    mesh.append(&hoop(1., 0.075, Quat::IDENTITY, gold));
+    bar(
+        &mut mesh,
+        Vec3::Y * 0.88,
+        Vec3::Y * 1.84,
+        0.10,
+        gold,
+        EMISSIVE,
+    );
+    bar(
+        &mut mesh,
+        Vec3::new(-0.34, 1.52, 0.),
+        Vec3::new(0.34, 1.52, 0.),
+        0.10,
+        gold,
+        EMISSIVE,
+    );
+    mesh
+}
+
 pub fn nail() -> MeshData {
     let mut mesh = MeshData::default();
     bar(
@@ -103,6 +137,67 @@ pub fn nail() -> MeshData {
         [1.0, 0.86, 0.52, 0.0],
         EMISSIVE,
     );
+    // Three swept stabilizers and a steel collar break up the hot tracer.
+    for fin in 0..3 {
+        let radial = Quat::from_rotation_z(fin as f32 * std::f32::consts::TAU / 3.0) * Vec3::X;
+        bar(
+            &mut mesh,
+            Vec3::Z * 0.12,
+            radial * 0.14 - Vec3::Z * 0.22,
+            0.031,
+            [0.59, 0.56, 0.48, 0.0],
+            0,
+        );
+    }
+    bar(
+        &mut mesh,
+        Vec3::NEG_Z * 0.09,
+        Vec3::Z * 0.03,
+        0.080,
+        [0.36, 0.40, 0.44, 0.0],
+        0,
+    );
+    mesh
+}
+
+/// A squat, copper-jacketed flechette with three broad cutting vanes.
+pub fn scatter_bolt() -> MeshData {
+    let mut mesh = MeshData::default();
+    let hot = [1., 0.18, 0.045, 0.];
+    bar(
+        &mut mesh,
+        Vec3::NEG_Z * 0.42,
+        Vec3::Z * 0.19,
+        0.054,
+        hot,
+        EMISSIVE,
+    );
+    for vane in 0..3 {
+        let rot = Quat::from_rotation_z(std::f32::consts::TAU * vane as f32 / 3.);
+        let tip = Vec3::Z * 0.33;
+        let heel = Vec3::NEG_Z * 0.21;
+        let edge = Vec3::new(0.25, 0., -0.17);
+        // Bevel both sides so the face catches the sun as the bolt spins.
+        for sign in [-1., 1.] {
+            let ridge = Vec3::new(0.06, sign * 0.045, -0.10);
+            for mut tri in [[tip, edge, ridge], [edge, heel, ridge], [heel, tip, ridge]] {
+                if sign < 0. {
+                    tri.swap(0, 1);
+                }
+                let normal = rot * (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize();
+                for pos in tri {
+                    mesh.indices.push(mesh.vertices.len() as u32);
+                    mesh.vertices.push(Vertex {
+                        pos: (rot * pos).to_array(),
+                        normal: normal.to_array(),
+                        uv: [0.; 2],
+                        color: [0.79, 0.40, 0.19, 0.],
+                        material: material(0, 0, UNTEXTURED),
+                    });
+                }
+            }
+        }
+    }
     mesh
 }
 
@@ -121,7 +216,20 @@ pub fn chain() -> MeshData {
 }
 
 pub fn hook_head() -> MeshData {
-    let mut mesh = MeshData::default();
+    let mut mesh = hoop(
+        0.19,
+        0.037,
+        Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+        [0.2, 0.83, 1.0, 0.0],
+    );
+    bar(
+        &mut mesh,
+        Vec3::NEG_Z * 0.41,
+        Vec3::Z * 0.34,
+        0.09,
+        [0.46, 0.53, 0.57, 0.0],
+        0,
+    );
     for i in 0..3 {
         let rot = Quat::from_rotation_z(i as f32 * std::f32::consts::TAU / 3.0);
         let elbow = rot * Vec3::new(0.29, 0.0, 0.21);

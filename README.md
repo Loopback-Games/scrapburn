@@ -19,11 +19,13 @@ Choose **Solo Race** to set up a Grand Prix, Time Trial, or Elimination race. Se
 - **Garage** lets you choose a vehicle type, chassis, and paint finish. Cars and trucks share a grid. ATVs and dirt bikes share another. Choose **Done** to equip your vehicle. In multiplayer, the host sets the class. Drivers equipped for the other class borrow the host’s chassis for that race.
 - **Settings** has five tabs: Graphics, Audio, Controls, Camera & View, and Gameplay. Switch tabs with Q and E (LB and RB on a gamepad). It is also available from the pause menu. Graphics covers the quality preset, render scale, display mode, V-sync, and a frame cap. Audio has volume sliders for master, music, effects, engines, and menus, and a soundtrack toggle to race to engines alone. Camera & View sets the chase camera and the HUD. Gameplay sets laps, rivals, and your racer name.
 
+In Time Trial, the two dashed gold lines and the finish line show your cumulative split. A gold square on the minimap marks the next timing line. Your first lap sets a reference. With a personal-best ghost for this track and vehicle grid, each split shows how far ahead or behind you are. At the second line and the finish, the smaller readout shows how much time you gained or lost in just that sector. Pause to review individual sector times and their differences from the ghost. The completed lap stays on screen until you reach the next timing gate.
+
 ### The circuits
 
 | Driver’s view | Circuit |
 |---|---|
-| ![Giant fossil ribs curl over the dirt straight opposite a sandstone arch](docs/media/dustbowl-loop.jpg) | **Dustbowl Loop.** Follow the wheel ruts under a leviathan’s ribs, then race the ore buckets across the refinery bend. A dust devil spins beside the back straight. The eight-meter sand shoulders give you room to run wide and still cross a checkpoint. |
+| ![Giant fossil ribs curl over the dirt straight opposite a sandstone arch](docs/media/dustbowl-loop.jpg) | **Dustbowl Loop.** Follow the wheel ruts under a leviathan’s ribs, then race the ore buckets across the refinery bend. Follow the twin wheel tracks onto the packed dirt beneath the refinery cableway and back to the main lane. When the bucket tips, the falling ore slows karts on the inside line. The main line stays clear. A dust devil spins beside the back straight. The eight-meter sand shoulders give you room to run wide and still cross a checkpoint. |
 | ![Tournament pennants over the approach to the sun-wheel gate](docs/media/castle-grindstone.jpg) | **Castle Grindstone.** Race beneath tournament pennants past the windmill and through a jeweled sun-wheel gate. Look over the low parapet for the slate-roofed great hall midway around the lap, then follow the torchlit ramparts to the drawbridge jump. |
 | ![A cargo airship above the neon launch straight under an aurora](docs/media/skyway-zero.jpg) | **Skyway Zero.** Launch alongside a cargo airship and follow the banked neon deck above a sea of clouds, past glowing billboards in tribute to 90s shooters, platformers and racers. A solar relay marks the far S-bends, and four boost strips reward a clean line. |
 | ![Mint and amethyst crystal spires leaning over a flagstone straight](docs/media/glass-orchard.jpg) | **Glass Orchard.** Follow the flagstones through a canopy of luminous quartz. The road doubles back into the grove halfway around the lap, with a boost strip on the way out. |
@@ -35,7 +37,10 @@ Drive through an item box to get one of these. The odds are weighted by your pos
 
 - **Nailer**: a burst of nails that spins out whoever it hits.
 - **Harpoon**: hooks the kart ahead and slingshots you past.
-- **Plasma Orb**: a slow plasma orb that hunts the leader and zaps everyone it passes.
+- **Scattershot** fires five short-range bolts in a fan.
+- **Holy Hand Grenade** drops behind your kart. Three seconds later it spins nearby rivals who are in sight of the blast.
+- **Shockwave** spins nearby rivals in every direction. Walls block the pulse.
+- **Plasma Orb** hunts the leader and zaps racers along its path. Only the last of two or more active racers can pick one up, with an 8% chance per box.
 
 ### Controls
 

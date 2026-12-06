@@ -10,7 +10,7 @@
 
 use std::f32::consts::{PI, TAU};
 
-use crate::songs::{BassPart, FILL, STEPS, Song, Theme, chord_letter};
+use crate::songs::{BassPart, FILL, LeadVoice, STEPS, Song, Theme, chord_letter};
 
 /// The slowest tempo the delay line is sized for.
 const MIN_BPM: f32 = 90.0;
@@ -275,7 +275,14 @@ impl Filters {
             g_hat: svf_g(7800.0, rate),
             g_crash: svf_g(4500.0, rate),
             g_snare: svf_g(1700.0, rate),
-            g_lead: svf_g(if song.tone.synth { 5200.0 } else { 3800.0 }, rate),
+            g_lead: svf_g(
+                if song.tone.lead_voice == LeadVoice::Guitar {
+                    3800.0
+                } else {
+                    5200.0
+                },
+                rate,
+            ),
         }
     }
 }
@@ -348,7 +355,14 @@ impl Lead {
         self.age = 0.0;
     }
 
-    fn sample(&mut self, rate: f32, k: &Coefs, filter: &Filters, double: f32, synth: bool) -> f32 {
+    fn sample(
+        &mut self,
+        rate: f32,
+        k: &Coefs,
+        filter: &Filters,
+        double: f32,
+        voice: LeadVoice,
+    ) -> f32 {
         let want = if self.on { 1.0 } else { 0.0 };
         let rate_amp = if self.on {
             k.lead_attack
@@ -367,23 +381,36 @@ impl Lead {
         let depth = ((self.age - 0.16) * 4.0).clamp(0.0, 1.0) * 0.28;
         let p = self.pitch + (self.vib * TAU).sin() * depth;
         let f = midi_hz(p) * dt;
-        let y = if synth {
-            // Clean: two detuned saws and a narrow pulse an octave down, softly rounded.
-            let mut x = (self.osc[0].saw(f) + self.osc[1].saw(f * 1.006)) * 0.5;
-            x += self.osc[2].pulse(f * 0.5, 0.3) * 0.3;
-            if double > 0.0 {
-                x += self.sub.saw(f * 0.5) * double * 0.6;
+        let y = match voice {
+            LeadVoice::Bell => {
+                let fundamental = self.osc[0].sine(f);
+                let overtone = self.osc[1].sine(2.76 * f);
+                (fundamental * 0.85 + overtone * self.pick * 0.57) / (1. + self.age * 2.4)
             }
-            (x * (1.0 + 0.8 * self.pick)).tanh() * 0.9
-        } else {
-            // Overdriven, brighter on each pick: a lead guitar.
-            let mut x = self.osc[0].saw(f) + self.osc[1].saw(f * 1.0047) * 0.8;
-            x += self.osc[2].pulse(f * 0.5, 0.5) * 0.35;
-            if double > 0.0 {
-                x += self.sub.saw(f * 0.5) * double;
+            LeadVoice::Brass => {
+                let reed = self.osc[0].saw(f) + self.osc[1].saw(f * 0.996) * 0.64;
+                let body = self.osc[2].sine(f * 0.5) * (0.20 + double * 0.4);
+                (reed * (0.55 + (self.age * 12.).min(1.) * 0.46) + body).tanh()
             }
-            let drive = 3.0 + 5.0 * self.pick;
-            (x * 0.4 * drive).tanh()
+            LeadVoice::Synth => {
+                // Clean: two detuned saws and a narrow pulse an octave down, softly rounded.
+                let mut x = (self.osc[0].saw(f) + self.osc[1].saw(f * 1.006)) * 0.5;
+                x += self.osc[2].pulse(f * 0.5, 0.3) * 0.3;
+                if double > 0.0 {
+                    x += self.sub.saw(f * 0.5) * double * 0.6;
+                }
+                (x * (1.0 + 0.8 * self.pick)).tanh() * 0.9
+            }
+            LeadVoice::Guitar => {
+                // Overdriven, brighter on each pick: a lead guitar.
+                let mut x = self.osc[0].saw(f) + self.osc[1].saw(f * 1.0047) * 0.8;
+                x += self.osc[2].pulse(f * 0.5, 0.5) * 0.35;
+                if double > 0.0 {
+                    x += self.sub.saw(f * 0.5) * double;
+                }
+                let drive = 3.0 + 5.0 * self.pick;
+                (x * 0.4 * drive).tanh()
+            }
         };
         self.lp.lp(y, filter.g_lead, 1.1) * self.amp
     }
@@ -962,9 +989,21 @@ impl Music {
         // Arpeggio over the sounding chord: root, octave, fifth, octave, tenth, octave,
         // fifth, twelfth.
         let r = self.sounding;
-        let pat = [0, 12, 7, 12, 12 + self.song.third(r), 12, 7, 19];
-        self.arp.note = (r + 24 + pat[step % pat.len()]) as f32;
-        self.arp.energy = if step % 4 == 0 { 1.0 } else { 0.75 };
+        let third = self.song.third(r);
+        let phrase = match self.theme {
+            Theme::Glass => [19, 12 + third, 12, 7, 12 + third, 12, 7, third],
+            Theme::Solar => [0, 7, 12, 12 + third, 7, 12, 19, 24],
+            Theme::Castle => [0, 7, 0, 12, third, 7, third, 19],
+            Theme::Dust => [0, 12, 7, third, 0, 7, 12, 19],
+            Theme::Menu => [0, third, 7, 12, 7, third, 12, 7],
+            Theme::Sky => [0, 12, 7, 12, 12 + third, 12, 7, 19],
+        };
+        self.arp.note = (r + 24 + phrase[step % phrase.len()]) as f32;
+        self.arp.energy = match step % 8 {
+            0 | 6 => 1.0,
+            3 => 0.84,
+            _ => 0.57,
+        };
     }
 
     /// Renders one stereo frame (already at the soundtrack's level).
@@ -1013,14 +1052,23 @@ impl Music {
         let bass = self.bass.sample(rate, f.attack, &k) * pump;
 
         let double = if sec.lead_double { 0.7 } else { 0.0 } + self.intensity * 0.3;
-        let lead = self.lead.sample(rate, &k, &f, double.min(0.8), tone.synth);
+        let lead = self
+            .lead
+            .sample(rate, &k, &f, double.min(0.8), tone.lead_voice);
         let arp_level = if sec.arp { 1.0 } else { self.intensity };
         let arp = if arp_level > 0.01 {
             let a = &mut self.arp;
             a.energy *= k.arp_decay;
             a.lfo = (a.lfo + dt * self.song.bpm / 60.0 / 8.0).fract();
             let width = 0.3 + 0.18 * (a.lfo * TAU * 2.0).sin();
-            let x = a.osc.pulse(midi_hz(a.note) * dt, width);
+            let inc = midi_hz(a.note) * dt;
+            let x = if self.theme == Theme::Glass {
+                // A struck bell's upper partial fades into its sustained fundamental.
+                let fundamental = a.osc.sine(inc);
+                fundamental * 0.8 + (a.osc.phase * TAU * 3.).sin() * a.energy * 0.5
+            } else {
+                a.osc.pulse(inc, width)
+            };
             let cutoff = 900.0 + 3200.0 * (0.5 - 0.5 * (a.lfo * TAU).cos());
             a.lp.lp(x, svf_g(cutoff, rate), 0.7) * a.energy * arp_level
         } else {

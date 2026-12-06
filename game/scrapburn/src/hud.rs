@@ -60,7 +60,77 @@ fn width(s: &str, scale: f32) -> f32 {
     rivet_render::label_width(s, scale)
 }
 
-pub struct HudInfo {
+#[derive(Clone, Copy, Default)]
+pub struct LapReview {
+    pub lap: u32,
+    /// Sector duration and change from the matching sector of the reference lap.
+    pub sectors: [Option<(f64, Option<f64>)>; 3],
+}
+
+impl LapReview {
+    pub fn record(&mut self, lap: u32, split: &TimeSplit) {
+        if lap != self.lap {
+            *self = Self {
+                lap,
+                ..Self::default()
+            };
+        }
+        self.sectors[split.sector - 1] = split.sector_time;
+    }
+}
+
+pub struct TimeSplit {
+    sector: usize,
+    elapsed: f64,
+    sector_time: Option<(f64, Option<f64>)>,
+    delta: Option<f64>,
+    headline: String,
+    detail: Option<String>,
+}
+
+impl TimeSplit {
+    pub fn new(
+        sector: usize,
+        elapsed: f64,
+        reference: Option<f64>,
+        previous: Option<&Self>,
+    ) -> Self {
+        let delta = reference.map(|t| elapsed - t);
+        let headline = match delta {
+            Some(d) if d.abs() < 0.005 => "EVEN".to_owned(),
+            Some(d) if d < 0.0 => format!("{:.2} S AHEAD", -d),
+            Some(d) => format!("{d:.2} S BEHIND"),
+            None => fmt_time(elapsed),
+        };
+        let previous = previous.filter(|p| p.sector + 1 == sector);
+        let change = previous.and_then(|p| Some(delta? - p.delta?));
+        let sector_time = if sector == 1 {
+            Some((elapsed, delta))
+        } else {
+            previous.map(|p| (elapsed - p.elapsed, change))
+        };
+        let detail = change.map(|d| {
+            if d.abs() < 0.005 {
+                "MATCHED SECTOR".into()
+            } else if d < 0.0 {
+                format!("GAINED {:.2} S THIS SECTOR", -d)
+            } else {
+                format!("LOST {d:.2} S THIS SECTOR")
+            }
+        });
+        Self {
+            sector,
+            delta,
+            elapsed,
+            sector_time,
+            headline: format!("S{sector}   {headline}"),
+            detail,
+        }
+    }
+}
+
+pub struct HudInfo<'a> {
+    pub split: Option<&'a TimeSplit>,
     pub lap: u32,
     /// Shown as "LAP n/total" in a race.
     pub total_laps: Option<u32>,
@@ -77,7 +147,7 @@ pub fn draw(
     h: f32,
     kart: &VehicleState,
     params: &VehicleParams,
-    info: &HudInfo,
+    info: &HudInfo<'_>,
     opts: &HudPrefs,
 ) {
     let ui = ui_scale(h, opts.scale);
@@ -90,20 +160,15 @@ pub fn draw(
     let time = fmt_time(info.lap_time);
     let ts = 4.2 * ui;
     let tw = width(&time, ts);
-    o.rect(
-        w * 0.5 - tw * 0.5 - 18.0 * ui,
-        14.0 * ui,
-        tw + 36.0 * ui,
-        112.0 * ui,
-        PANEL,
+    let sub = format!(
+        "LAST {}   BEST {}{}",
+        info.last.map_or_else(|| "--".into(), fmt_time),
+        info.best.map_or_else(|| "--".into(), fmt_time),
+        if info.ghost { "   GHOST ON" } else { "" }
     );
-    o.rect(
-        w * 0.5 - tw * 0.5 - 18.0 * ui,
-        14.0 * ui,
-        tw + 36.0 * ui,
-        3.0 * ui,
-        ACCENT,
-    );
+    let panel_w = tw.max(width(&lap, 2.5 * ui)).max(width(&sub, 1.5 * ui)) + 36.0 * ui;
+    o.rect((w - panel_w) * 0.5, 14.0 * ui, panel_w, 112.0 * ui, PANEL);
+    o.rect((w - panel_w) * 0.5, 14.0 * ui, panel_w, 3.0 * ui, ACCENT);
     text(
         o,
         w * 0.5 - width(&lap, 2.5 * ui) * 0.5,
@@ -113,12 +178,6 @@ pub fn draw(
         &lap,
     );
     text(o, w * 0.5 - tw * 0.5, 46.0 * ui, ts, WHITE, &time);
-    let sub = format!(
-        "LAST {}   BEST {}{}",
-        info.last.map_or_else(|| "--".into(), fmt_time),
-        info.best.map_or_else(|| "--".into(), fmt_time),
-        if info.ghost { "   GHOST ON" } else { "" }
-    );
     text(
         o,
         w * 0.5 - width(&sub, 1.5 * ui) * 0.5,
@@ -127,6 +186,48 @@ pub fn draw(
         DIM,
         &sub,
     );
+
+    if let Some(split) = info.split {
+        let scale = 2.2 * ui;
+        let detail_scale = 1.5 * ui;
+        let headline_w = width(&split.headline, scale);
+        let detail_w = split
+            .detail
+            .as_ref()
+            .map_or(0.0, |s| width(s, detail_scale));
+        let panel_w = headline_w.max(detail_w) + 18.0 * ui;
+        let panel_h = if split.detail.is_some() { 44.0 } else { 26.0 };
+        o.rect(
+            (w - panel_w) * 0.5,
+            128.0 * ui,
+            panel_w,
+            panel_h * ui,
+            PANEL,
+        );
+        let color = match split.delta {
+            Some(d) if d <= -0.005 => [0.54, 1.0, 0.72, 1.0],
+            Some(d) if d >= 0.005 => ACCENT,
+            _ => WHITE,
+        };
+        text(
+            o,
+            (w - headline_w) * 0.5,
+            132.0 * ui,
+            scale,
+            color,
+            &split.headline,
+        );
+        if let Some(detail) = &split.detail {
+            text(
+                o,
+                (w - detail_w) * 0.5,
+                155.0 * ui,
+                detail_scale,
+                WHITE,
+                detail,
+            );
+        }
+    }
 
     // Speed, bottom right: big number plus a segmented bar.
     if opts.speedometer {
@@ -310,8 +411,27 @@ pub struct CircuitHud {
     pub rounds: usize,
 }
 
+/// The sector being driven and the checkpoint that ends it.
+pub struct TrialSector {
+    number: usize,
+    exit: glam::Vec3,
+}
+
+impl TrialSector {
+    pub fn current(track: &crate::track::Track, last_checkpoint: usize) -> Self {
+        let gates = crate::track::split_gates(track.id, track.checkpoints.len());
+        let sector = gates.partition_point(|&gate| gate <= last_checkpoint);
+        let exit = gates.get(sector).copied().unwrap_or(0);
+        Self {
+            number: sector + 1,
+            exit: track.checkpoints[exit].center,
+        }
+    }
+}
+
 /// Race-level HUD data.
 pub struct RaceHud<'a> {
+    pub trial_sector: Option<TrialSector>,
     pub position: usize,
     pub racers: usize,
     /// Seconds before GO (negative after), while the label should show.
@@ -326,18 +446,30 @@ pub struct RaceHud<'a> {
 /// Position, minimap, and countdown.
 pub fn draw_race(o: &mut Overlay, w: f32, h: f32, race: &RaceHud, opts: &HudPrefs) {
     let ui = ui_scale(h, opts.scale);
-    // Position, top left.
-    let pos = ordinal(race.position);
-    let total = format!("/{}", race.racers);
-    text(o, 26.0 * ui, 20.0 * ui, 9.0 * ui, WHITE, &pos);
-    text(
-        o,
-        26.0 * ui + width(&pos, 9.0 * ui) + 6.0 * ui,
-        50.0 * ui,
-        3.0 * ui,
-        DIM,
-        &total,
-    );
+    if let Some(sector) = &race.trial_sector {
+        text(o, 26.0 * ui, 20.0 * ui, 2.2 * ui, DIM, "SECTOR");
+        text(
+            o,
+            26.0 * ui,
+            47.0 * ui,
+            4.2 * ui,
+            WHITE,
+            &format!("{} / 3", sector.number),
+        );
+    } else {
+        // Position, top left.
+        let pos = ordinal(race.position);
+        let total = format!("/{}", race.racers);
+        text(o, 26.0 * ui, 20.0 * ui, 9.0 * ui, WHITE, &pos);
+        text(
+            o,
+            26.0 * ui + width(&pos, 9.0 * ui) + 6.0 * ui,
+            50.0 * ui,
+            3.0 * ui,
+            DIM,
+            &total,
+        );
+    }
 
     // Minimap, bottom left.
     if opts.minimap {
@@ -360,6 +492,28 @@ pub fn draw_race(o: &mut Overlay, w: f32, h: f32, race: &RaceHud, opts: &HudPref
                 3.0 * ui,
                 [0.85, 0.82, 0.78, 0.8],
             );
+        }
+        if let Some(sector) = &race.trial_sector {
+            let (x, y) = mm.project(sector.exit);
+            // A hollow marker stays distinct from the solid kart, which draws over it.
+            let outer = 7.0 * ui;
+            let stroke = 2.5 * ui;
+            for offset in [-outer, outer - stroke] {
+                o.rect(
+                    x - outer,
+                    y + offset,
+                    2.0 * outer,
+                    stroke,
+                    [1.0, 0.84, 0.30, 1.0],
+                );
+                o.rect(
+                    x + offset,
+                    y - outer,
+                    stroke,
+                    2.0 * outer,
+                    [1.0, 0.84, 0.30, 1.0],
+                );
+            }
         }
         for (p, tint, me) in &race.karts {
             let (x, y) = mm.project(*p);
@@ -411,6 +565,64 @@ pub fn draw_race(o: &mut Overlay, w: f32, h: f32, race: &RaceHud, opts: &HudPref
             &format!("CIRCUIT  ROUND {} / {}", c.round, c.rounds),
         );
     }
+}
+
+/// Checkered finish ribbon for the cool-down before the standings open.
+pub fn draw_finish(o: &mut Overlay, w: f32, h: f32, place: u32, time: f64, scale: u8) {
+    use rivet_render::{Face, label_width_face};
+
+    let ui = ui_scale(h, scale).min(w / 600.);
+    let cx = w * 0.5;
+    let cy = h * 0.32;
+    let headline = if place == 1 { "YOU WIN!" } else { "FINISH!" };
+    let detail = format!("{} PLACE    {}", ordinal(place as usize), fmt_time(time));
+    let half = 230. * ui;
+    o.rect(
+        cx - half,
+        cy - 61. * ui,
+        half * 2.,
+        134. * ui,
+        [0.045, 0.035, 0.03, 0.93],
+    );
+    o.rect(cx - half, cy + 70. * ui, half * 2., 3. * ui, ACCENT);
+    // Checker blocks flank the stencil title, leaving the road visible underneath.
+    let cell = 10. * ui;
+    for side in [-1., 1.] {
+        let x = cx + side * (half - 3. * cell) - 2. * cell;
+        for row in 0..3 {
+            for col in 0..4 {
+                if (row + col) % 2 == 0 {
+                    o.rect(
+                        x + col as f32 * cell,
+                        cy + (row as f32 - 1.5) * cell,
+                        cell,
+                        cell,
+                        WHITE,
+                    );
+                }
+            }
+        }
+    }
+    let size =
+        (8. * ui).min((2. * half - 12. * cell) / label_width_face(Face::Display, headline, 1.));
+    let x = cx - label_width_face(Face::Display, headline, size) * 0.5;
+    o.label_gradient_centered(
+        Face::Display,
+        x,
+        cy - 9. * ui,
+        size,
+        WHITE,
+        [1., 0.79, 0.47, 1.],
+        headline,
+    );
+    let size = 2.7 * ui;
+    o.label_centered(
+        cx - width(&detail, size) * 0.5,
+        cy + 46. * ui,
+        size,
+        WHITE,
+        &detail,
+    );
 }
 
 /// Elimination: racers left, a pulsing warning in last place, and the knockout callout.
@@ -846,6 +1058,9 @@ pub fn draw_item_slot(
         return;
     };
     let color = match item {
+        ItemKind::HolyGrenade => [1., 0.78, 0.22, 1.],
+        ItemKind::Scattershot => [1.0, 0.34, 0.19, 1.0],
+        ItemKind::Shockwave => [0.82, 0.55, 1.0, 1.0],
         ItemKind::Nailer => [1.0, 0.65, 0.25, 1.0],
         ItemKind::Harpoon => [0.25, 0.86, 1.0, 1.0],
         ItemKind::PlasmaOrb => [0.50, 1.0, 0.35, 1.0],
@@ -863,6 +1078,29 @@ pub fn draw_item_slot(
         o.triangle(points.map(|[u, v]| [x + u * size, y + v * size]), color);
     };
     match item {
+        ItemKind::HolyGrenade => {
+            for i in 0..12 {
+                let edge = |i: i32| {
+                    let (s, c) = (i as f32 * std::f32::consts::TAU / 12.).sin_cos();
+                    [0.5 + 0.23 * c, 0.61 + 0.23 * s]
+                };
+                shard([[0.5, 0.61], edge(i), edge(i + 1)], c);
+            }
+            o.rect(
+                x + size * 0.47,
+                y + size * 0.14,
+                size * 0.06,
+                size * 0.28,
+                WHITE,
+            );
+            o.rect(
+                x + size * 0.40,
+                y + size * 0.21,
+                size * 0.20,
+                size * 0.06,
+                WHITE,
+            );
+        }
         ItemKind::Nailer => {
             for shift in [0.0, 0.13, 0.26] {
                 shard(
@@ -883,6 +1121,29 @@ pub fn draw_item_slot(
                 );
             }
         }
+        ItemKind::Scattershot => {
+            for tip in [0.19, 0.50, 0.81] {
+                shard([[0.50, 0.79], [tip - 0.055, 0.27], [tip + 0.055, 0.21]], c);
+            }
+        }
+        ItemKind::Shockwave => {
+            for radius in [0.14, 0.30] {
+                for segment in 0..12 {
+                    let point = |step: i32, r: f32| {
+                        let (y, x) = (step as f32 * std::f32::consts::TAU / 12.).sin_cos();
+                        [0.5 + x * r, 0.5 + y * r]
+                    };
+                    shard(
+                        [
+                            point(segment, radius),
+                            point(segment + 1, radius),
+                            point(segment, radius - 0.08),
+                        ],
+                        c,
+                    );
+                }
+            }
+        }
         ItemKind::Harpoon => {
             shard([[0.2, 0.79], [0.28, 0.80], [0.74, 0.25]], c);
             shard([[0.34, 0.43], [0.77, 0.22], [0.67, 0.65]], c);
@@ -895,11 +1156,12 @@ pub fn draw_item_slot(
         }
     }
     let name = item.name();
+    let label_scale = (1.6 * ui).min((size + 44. * ui) / width(name, 1.));
     text(
         o,
-        x + size * 0.5 - width(name, 1.6 * ui) * 0.5,
+        x + size * 0.5 - width(name, label_scale) * 0.5,
         y + size + 14.0 * ui,
-        1.6 * ui,
+        label_scale,
         color,
         name,
     );
@@ -940,6 +1202,61 @@ pub fn draw_fps_counter(o: &mut Overlay, w: f32, h: f32, fps: f32, scale: u8) {
 mod tests {
     use super::*;
     use rivet_physics::VehicleParams;
+
+    #[test]
+    fn pause_review_keeps_the_finished_lap_until_the_next_timing_gate() {
+        let mut review = LapReview::default();
+        let a = TimeSplit::new(1, 10.0, Some(9.5), None);
+        let b = TimeSplit::new(2, 20.25, Some(20.0), Some(&a));
+        let c = TimeSplit::new(3, 30.25, Some(30.0), Some(&b));
+        for split in [&a, &b, &c] {
+            review.record(1, split);
+        }
+        assert_eq!(
+            review.sectors,
+            [
+                Some((10.0, Some(0.5))),
+                Some((10.25, Some(-0.25))),
+                Some((10.0, Some(0.0)))
+            ]
+        );
+        review.record(2, &TimeSplit::new(1, 9.7, None, Some(&c)));
+        assert_eq!(review.lap, 2);
+        assert_eq!(review.sectors, [Some((9.7, None)), None, None]);
+    }
+
+    #[test]
+    fn next_sector_marker_advances_to_the_finish_then_wraps() {
+        use crate::track::{TRACKS, build_track, split_gates};
+        let track = build_track(&TRACKS[0]);
+        let [first, second] = split_gates(track.id, track.checkpoints.len());
+        for (passed, sector, exit) in [
+            (0, 1, first),
+            (first, 2, second),
+            (second, 3, 0),
+            (0, 1, first),
+        ] {
+            let current = TrialSector::current(&track, passed);
+            assert_eq!(current.number, sector);
+            assert_eq!(current.exit, track.checkpoints[exit].center);
+        }
+    }
+
+    #[test]
+    fn sector_gain_can_close_a_deficit_without_taking_the_lead() {
+        let first = TimeSplit::new(1, 21.0, Some(20.0), None);
+        let second = TimeSplit::new(2, 40.25, Some(40.0), Some(&first));
+        assert_eq!(second.headline, "S2   0.25 S BEHIND");
+        assert_eq!(second.detail.as_deref(), Some("GAINED 0.75 S THIS SECTOR"));
+        let finish = TimeSplit::new(3, 62.0, Some(60.0), Some(&second));
+        assert_eq!(finish.detail.as_deref(), Some("LOST 1.75 S THIS SECTOR"));
+        assert!(
+            TimeSplit::new(1, 19.0, Some(20.0), Some(&finish))
+                .detail
+                .is_none()
+        );
+        assert!(TimeSplit::new(2, 39.0, None, Some(&first)).detail.is_none());
+    }
 
     #[test]
     fn ui_scale_applies_percent_and_clamps() {

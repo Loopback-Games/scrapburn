@@ -207,6 +207,7 @@ impl MenuHits {
 
 /// Race status for the pause preview.
 pub struct PauseInfo {
+    pub review: Option<crate::hud::LapReview>,
     pub position: usize,
     pub racers: usize,
     /// The lap being driven (1-based) and the race length, if it has one.

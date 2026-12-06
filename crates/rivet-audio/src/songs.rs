@@ -73,6 +73,14 @@ impl Theme {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeadVoice {
+    Guitar,
+    Synth,
+    Bell,
+    Brass,
+}
+
 /// How a song sounds: the same band, set up differently.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Tone {
@@ -88,8 +96,7 @@ pub(crate) struct Tone {
     pub delay: f32,
     /// Semitones added to the written melody.
     pub lead_shift: f32,
-    /// A clean, gliding synth lead instead of an overdriven guitar-like one.
-    pub synth: bool,
+    pub lead_voice: LeadVoice,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -425,7 +432,7 @@ const DUST: Song = Song {
         arp: 0.15,
         delay: 0.3,
         lead_shift: 12.0,
-        synth: false,
+        lead_voice: LeadVoice::Guitar,
     },
     sections: &[
         Section {
@@ -600,7 +607,7 @@ const CASTLE: Song = Song {
         arp: 0.12,
         delay: 0.25,
         lead_shift: 0.0,
-        synth: false,
+        lead_voice: LeadVoice::Guitar,
     },
     sections: &[
         Section {
@@ -732,7 +739,7 @@ const SKY: Song = Song {
         arp: 0.22,
         delay: 0.4,
         lead_shift: 0.0,
-        synth: true,
+        lead_voice: LeadVoice::Synth,
     },
     sections: &[
         Section {
@@ -834,7 +841,7 @@ const MENU: Song = Song {
         arp: 0.14,
         delay: 0.45,
         lead_shift: 0.0,
-        synth: true,
+        lead_voice: LeadVoice::Synth,
     },
     sections: &[
         Section {
@@ -863,6 +870,7 @@ const GLASS: Song = Song {
     majors: &[0, 5, 7],
     loop_to: 0,
     tone: Tone {
+        lead_voice: LeadVoice::Bell,
         cab: 4600.,
         delay: 0.54,
         arp: 0.26,
@@ -871,11 +879,25 @@ const GLASS: Song = Song {
     sections: &[
         Section {
             arp: true,
+            bass: BassPart::Pattern(&["x--.--o.x---o-..", "x--.o-..x--.o-x-"]),
             ..section(
                 8,
                 &[A, F, C, G],
                 &[("M--M--H-.M--H---", "")],
-                SKY_VERSE_DRUMS,
+                &[
+                    groove(
+                        "x.....x.x..x....",
+                        "....x....g..x...",
+                        "x.-.x.-.x.o.x.-.",
+                        "",
+                    ),
+                    groove(
+                        "x..x....x.....x.",
+                        "....x..g....x...",
+                        "x.-.x.o.x.-.x.o.",
+                        "...............h",
+                    ),
+                ],
             )
         },
         Section {
@@ -896,6 +918,7 @@ const SOLAR: Song = Song {
     loop_to: 0,
     tone: Tone {
         drive: 10.,
+        lead_voice: LeadVoice::Brass,
         cab: 6700.,
         lead: 0.30,
         ..DUST.tone
@@ -903,7 +926,26 @@ const SOLAR: Song = Song {
     sections: &[
         Section {
             fill: true,
-            ..section(8, &[D, A, B, G], &[("O---H-H-O---H-H-", "")], PRE_DRUMS)
+            bass: BassPart::Pattern(&["x---o-x-x---o-x-", "x-o-x---x-o-o---"]),
+            ..section(
+                8,
+                &[D, A, B, G],
+                &[("O---H-H-O---H-H-", "")],
+                &[
+                    groove(
+                        "x...x...x...x...",
+                        "....X.......X...",
+                        "..o...x...o...x.",
+                        "",
+                    ),
+                    groove(
+                        "x...x...x...x..x",
+                        "....X.....g.X...",
+                        "..o...x...o...o.",
+                        "..............ml",
+                    ),
+                ],
+            )
         },
         Section {
             lead: Some(&[

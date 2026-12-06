@@ -8,11 +8,29 @@ use crate::songs::Theme;
 /// Soundtrack level in the final mix.
 const MUSIC_LEVEL: f32 = 0.42;
 
+/// Engine revs (0..~1.1) for a speed ratio (of top speed): idle at rest, climbing through
+/// five gears and dropping at each shift, still pulling in top gear above top speed (boosts).
+pub fn engine_rpm(ratio: f32) -> f32 {
+    const SHIFTS: [f32; 6] = [0.0, 0.16, 0.34, 0.54, 0.76, 1.0];
+    let r = ratio.max(0.0);
+    let g = (0..5).find(|&g| r < SHIFTS[g + 1]).unwrap_or(4);
+    let t = ((r - SHIFTS[g]) / (SHIFTS[g + 1] - SHIFTS[g])).min(1.3);
+    let floor = if g == 0 { 0.16 } else { 0.42 };
+    floor + (0.95 - floor) * t
+}
+
 /// One-shot effects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sfx {
     Pickup,
     NailShot,
+    NailBurst {
+        rounds: u8,
+        interval_ms: u16,
+    },
+    Scattershot,
+    Shockwave,
+    HolyChimes,
     Harpoon,
     Hit,
     Zap,
@@ -20,6 +38,7 @@ pub enum Sfx {
     Whoosh,
     Beep,
     BeepGo,
+    Finish,
     /// Menu: the selection moved.
     UiMove,
     /// Menu: a choice was activated.
@@ -52,6 +71,13 @@ impl Sfx {
         match self {
             Sfx::Pickup => 0.3,
             Sfx::NailShot => 0.09,
+            Sfx::NailBurst {
+                rounds,
+                interval_ms,
+            } => f32::from(rounds.max(1)) * f32::from(interval_ms.max(1)) / 1000.,
+            Sfx::Scattershot => 0.24,
+            Sfx::Shockwave => 0.54,
+            Sfx::HolyChimes => 3.0,
             Sfx::Harpoon => 0.5,
             Sfx::Hit => 0.35,
             Sfx::Zap => 0.35,
@@ -59,6 +85,7 @@ impl Sfx {
             Sfx::Whoosh => 0.7,
             Sfx::Beep => 0.2,
             Sfx::BeepGo => 0.6,
+            Sfx::Finish => 1.24,
             Sfx::UiMove => 0.05,
             Sfx::UiSelect => 0.1,
             Sfx::UiBack => 0.09,
@@ -66,9 +93,35 @@ impl Sfx {
     }
 }
 
+/// Combustion cadence and intake voicing for the four chassis classes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum EngineVoice {
+    #[default]
+    Sport,
+    Diesel,
+    Quad,
+    Motocross,
+}
+
+impl EngineVoice {
+    // Idle firing rate, rev range, exhaust body and intake brightness.
+    fn tuning(self) -> (f32, f32, f32, f32) {
+        match self {
+            Self::Sport => (30., 158., 0.31, 0.40),
+            Self::Diesel => (22., 100., 0.49, 0.17),
+            Self::Quad => (20., 125., 0.36, 0.56),
+            Self::Motocross => (32., 207., 0.17, 0.83),
+        }
+    }
+}
+
 /// Messages from the game to the mixer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
+    Voice {
+        id: u8,
+        voice: EngineVoice,
+    },
     /// Continuous engine for kart `id`: `rpm` 0..1, `load` (throttle) 0..1, `gain` 0..1,
     /// `pan` -1 (left)..1 (right).
     Engine {
@@ -92,6 +145,7 @@ pub enum Command {
     /// The Plasma Orb's hum (gain 0 when none is flying).
     OrbHum {
         gain: f32,
+        pan: f32,
     },
     /// Silences every continuous voice (menus, pause). The soundtrack has its own control.
     StopLoops,
@@ -117,6 +171,10 @@ const MAX_ONE_SHOTS: usize = 48;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Loop {
+    voice: EngineVoice,
+    intake_phase: f32,
+    /// Remaining time in the ignition cut during a loaded upshift.
+    shift_cut: f32,
     rpm: f32,
     gain: f32,
     pan: f32,
@@ -205,7 +263,7 @@ impl Mixer {
             Command::Skid { gain, pan, .. } | Command::Play { gain, pan, .. } => {
                 gain.is_finite() && pan.is_finite()
             }
-            Command::OrbHum { gain } => gain.is_finite(),
+            Command::OrbHum { gain, pan } => gain.is_finite() && pan.is_finite(),
             Command::Music {
                 gain,
                 muffle,
@@ -213,12 +271,13 @@ impl Mixer {
                 ..
             } => gain.is_finite() && muffle.is_finite() && intensity.is_finite(),
             Command::Volume { gain, .. } => gain.is_finite(),
-            Command::StopLoops => true,
+            Command::StopLoops | Command::Voice { .. } => true,
         };
         if !finite {
             return;
         }
         match cmd {
+            Command::Voice { id, voice } => self.engines[id as usize % VOICES].voice = voice,
             Command::Engine {
                 id,
                 rpm,
@@ -232,6 +291,9 @@ impl Mixer {
                     e.pan = pan;
                 }
                 let load = load.clamp(0.0, 1.0);
+                if e.target_gain > 0. && load > 0.55 && e.target_rpm - rpm > 0.30 {
+                    e.shift_cut = 0.075;
+                }
                 // Lifting off hard at high revs: the exhaust crackles and pops.
                 if e.target_load > 0.6 && load < 0.2 && e.rpm > 0.55 {
                     e.crackle = 0.7;
@@ -256,7 +318,10 @@ impl Mixer {
                     lp: 0.0,
                 });
             }
-            Command::OrbHum { gain } => self.orb.target_gain = gain.clamp(0.0, 1.0),
+            Command::OrbHum { gain, pan } => {
+                self.orb.target_gain = gain.clamp(0., 1.);
+                self.orb.target_pan = pan.clamp(-1., 1.);
+            }
             Command::Music {
                 theme,
                 gain,
@@ -311,7 +376,10 @@ impl Mixer {
                 e.gain += (e.target_gain - e.gain) * smooth;
                 e.pan += (e.target_pan - e.pan) * smooth;
                 e.load += (e.target_load - e.load) * smooth * 0.5;
-                let f = 30.0 + e.rpm * 150.0;
+                let (idle, range, bass, bite) = e.voice.tuning();
+                // A soft uneven idle gives way to an even firing rate under load.
+                let cadence = 1.0 + (FIRING[e.cyl] - 0.8) * (0.15 - 0.1 * e.load);
+                let f = (idle + e.rpm * range) * cadence;
                 e.phase += f * dt;
                 if e.phase >= 1.0 {
                     e.phase -= 1.0;
@@ -319,8 +387,14 @@ impl Mixer {
                 }
                 e.sub_phase = (e.sub_phase + f * 0.5 * dt).fract();
                 let pulse = (-e.phase * 7.0).exp() * FIRING[e.cyl];
-                let body = (e.sub_phase * TAU).sin() * 0.22;
-                let raw = pulse + n1 * pulse * 0.3 + body;
+                let body = (e.sub_phase * TAU).sin() * bass;
+                // Intake resonance tracks shaft speed and opens as the throttle comes on.
+                e.intake_phase = (e.intake_phase + f * 3.0 * dt).fract();
+                let intake = (e.intake_phase * TAU + 0.8 * (e.phase * TAU).sin()).sin();
+                let raw = pulse
+                    + n1 * pulse * (0.14 + 0.16 * e.load)
+                    + body
+                    + intake * bite * (0.06 + e.load * 0.40);
                 let cutoff = 0.04 + 0.22 * e.rpm.min(1.0) + 0.22 * e.load;
                 e.lp += (raw - e.lp) * cutoff;
                 e.hp += (e.lp - e.hp) * 0.004;
@@ -337,7 +411,15 @@ impl Mixer {
                     y += n1 * e.pop * 2.4;
                     e.pop *= 0.993;
                 }
-                let s = y * e.gain * (0.18 + 0.1 * e.load);
+                // A brief dip between gears makes a shift audible over the music.
+                let ignition = if e.shift_cut > 0. {
+                    let cut = (std::f32::consts::PI * e.shift_cut / 0.075).sin();
+                    e.shift_cut = (e.shift_cut - dt).max(0.);
+                    1. - 0.70 * cut * cut
+                } else {
+                    1.
+                };
+                let s = y * ignition * e.gain * (0.18 + 0.1 * e.load);
                 let (gl, gr) = pan_gains(e.pan);
                 el += s * gl;
                 er += s * gr;
@@ -345,13 +427,13 @@ impl Mixer {
 
             // Skids: band-limited noise.
             for i in 0..VOICES {
+                if self.skids[i].gain < 1e-4 && self.skids[i].target_gain == 0.0 {
+                    continue;
+                }
                 let n = self.white();
                 let k = &mut self.skids[i];
                 k.gain += (k.target_gain - k.gain) * smooth;
                 k.pan += (k.target_pan - k.pan) * smooth;
-                if k.gain < 1e-4 && k.target_gain == 0.0 {
-                    continue;
-                }
                 k.lp += (n - k.lp) * 0.35;
                 let s = (n - k.lp) * k.gain * 0.12;
                 let (gl, gr) = pan_gains(k.pan);
@@ -369,9 +451,11 @@ impl Mixer {
                     let s = (o.phase * TAU).sin()
                         * (0.6 + 0.4 * (o.sub_phase * TAU).sin())
                         * o.gain
-                        * 0.25;
-                    fl += s;
-                    fr += s;
+                        * 0.35;
+                    o.pan += (o.target_pan - o.pan) * smooth;
+                    let (left, right) = pan_gains(o.pan);
+                    fl += s * left;
+                    fr += s * right;
                 }
             }
 
@@ -389,9 +473,34 @@ impl Mixer {
                         sh.phase = (sh.phase + f * dt).fract();
                         (sh.phase * TAU).sin() * env * 0.35
                     }
-                    Sfx::NailShot => {
-                        sh.phase = (sh.phase + 1900.0 * dt).fract();
-                        ((sh.phase * TAU).sin() * 0.5 + n * 0.6) * env * env * 0.4
+                    Sfx::NailShot | Sfx::NailBurst { .. } => {
+                        let env = if let Sfx::NailBurst { interval_ms, .. } = sh.sfx {
+                            1. - (t * 1000. / f32::from(interval_ms.max(1))).fract()
+                        } else {
+                            env
+                        };
+                        sh.phase = (sh.phase + (380. + 1720. * env.powi(4)) * dt).fract();
+                        let click = n * env.powi(6);
+                        ((sh.phase * TAU).sin() * 0.48 + click) * env * env * 0.48
+                    }
+                    Sfx::Scattershot => {
+                        sh.phase = (sh.phase + (72. + 260. * env.powi(5)) * dt).fract();
+                        sh.lp += (n - sh.lp) * (0.06 + env * 0.42);
+                        ((sh.phase * TAU).sin() * 0.62 + sh.lp) * env.powi(3) * 0.65
+                    }
+                    Sfx::Shockwave => {
+                        sh.phase = (sh.phase + (47. + 350. * env.powi(3)) * dt).fract();
+                        let carrier = sh.phase * TAU;
+                        (carrier + (carrier * 2.).sin() * env * 2.4).sin() * env * 0.55
+                    }
+                    Sfx::HolyChimes => {
+                        // Three bells ascend through a major triad before the blast.
+                        let hz = [392., 493.88, 587.33][(t as usize).min(2)];
+                        sh.phase = (sh.phase + hz * dt).fract();
+                        let p = sh.phase * TAU;
+                        let beat = t.fract();
+                        let envelope = (beat * 70.).min(1.) * (1. - beat).powi(3);
+                        (p.sin() + 0.32 * (p * 2.).sin() + 0.13 * (p * 4.).sin()) * envelope * 0.30
                     }
                     Sfx::Harpoon => {
                         sh.phase += dt;
@@ -436,6 +545,27 @@ impl Mixer {
                         let f = if t < 0.035 { 700.0 } else { 480.0 };
                         sh.phase = (sh.phase + f * dt).fract();
                         (sh.phase * TAU).sin() * env * 0.28
+                    }
+                    Sfx::Finish => {
+                        // Short brass-like pickup notes resolve into a sustained octave.
+                        let (hz, age) = if t < 0.42 {
+                            let note = ((t / 0.14) as usize).min(2);
+                            ([392., 493.88, 587.33][note], t - note as f32 * 0.14)
+                        } else {
+                            (783.99, t - 0.42)
+                        };
+                        sh.phase = (sh.phase + hz * dt).fract();
+                        let p = sh.phase * TAU;
+                        let attack = (age * 65.).clamp(0., 1.);
+                        let release = if t < 0.42 {
+                            ((0.14 - age) * 32.).clamp(0., 1.)
+                        } else {
+                            env.sqrt()
+                        };
+                        (p.sin() + 0.35 * (2. * p).sin() + 0.16 * (3. * p).sin())
+                            * attack
+                            * release
+                            * 0.42
                     }
                     Sfx::Beep | Sfx::BeepGo => {
                         let f = if sh.sfx == Sfx::Beep { 520.0 } else { 1040.0 };
@@ -578,6 +708,32 @@ mod tests {
             peaks(true),
             peaks(false)
         );
+    }
+
+    #[test]
+    fn firing_one_burst_schedules_each_report_at_the_weapon_cadence() {
+        let mut mixer = Mixer::new(RATE);
+        mixer.apply(Command::Play {
+            sfx: Sfx::NailBurst {
+                rounds: 12,
+                interval_ms: 50,
+            },
+            gain: 1.,
+            pan: 0.8,
+        });
+        for _ in 0..12 {
+            let report = render(&mut mixer, 0.05);
+            let split = report.len() / 4;
+            assert!(rms(&report[..split]) > 3. * rms(&report[report.len() - split..]));
+            let (left, right) = report
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .fold((0., 0.), |(l, r), p| (l + p[0] * p[0], r + p[1] * p[1]));
+            assert!(right > 2. * left);
+        }
+        render(&mut mixer, 0.01);
+        assert_eq!(mixer.active_one_shots(), 0);
     }
 
     #[test]

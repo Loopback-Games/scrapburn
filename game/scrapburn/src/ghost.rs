@@ -7,6 +7,21 @@ use glam::{Quat, Vec3};
 const SAMPLE_DT: f32 = 1.0 / 30.0;
 const MAGIC: &[u8; 4] = b"NRGH";
 const VERSION: u32 = 1;
+// Original readers stop after the sample array. The optional trailer stores both timing gates.
+const SPLIT_TAG: &[u8; 4] = b"SPL1";
+type GateTimes = [(u32, f64); 2];
+
+fn read_gate_times(trailer: &[u8], lap_time: f64) -> Option<GateTimes> {
+    let data = trailer.strip_prefix(SPLIT_TAG)?;
+    let read = |bytes: &[u8]| {
+        Some((
+            u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?),
+            f64::from_le_bytes(bytes.get(4..12)?.try_into().ok()?),
+        ))
+    };
+    let (a, b) = (read(data.get(..12)?)?, read(data.get(12..)?)?);
+    (a.0 > 0 && a.0 < b.0 && a.1 > 0.0 && a.1 < b.1 && b.1 < lap_time).then_some([a, b])
+}
 /// Bytes per sample: t, pos (3), rot (4).
 const SAMPLE_BYTES: usize = 8 * 4;
 
@@ -23,6 +38,7 @@ pub struct GhostSample {
 pub struct Ghost {
     pub lap_time: f64,
     pub samples: Vec<GhostSample>,
+    gate_times: Option<GateTimes>,
 }
 
 impl Ghost {
@@ -40,6 +56,32 @@ impl Ghost {
         Some((pos, rot))
     }
 
+    /// Use the recorded crossing, or reconstruct it from the ordered samples of an older lap.
+    pub fn split_time(&self, checkpoints: &[crate::track::Checkpoint], gate: usize) -> Option<f64> {
+        checkpoints.get(gate)?;
+        if let Some((_, t)) = self
+            .gate_times
+            .iter()
+            .flatten()
+            .find(|(id, _)| *id as usize == gate)
+        {
+            return Some(*t);
+        }
+        let mut next = 1;
+        for pair in self.samples.windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            if let Some(f) =
+                crate::laps::crossing_fraction(checkpoints.get(next)?, a.pos.into(), b.pos.into())
+            {
+                if next == gate {
+                    return Some(f64::from(a.t + f * (b.t - a.t)));
+                }
+                next += 1;
+            }
+        }
+        None
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(20 + self.samples.len() * SAMPLE_BYTES);
         out.extend(MAGIC);
@@ -52,6 +94,13 @@ impl Ghost {
                 out.extend(v.to_le_bytes());
             }
         }
+        if let Some(gates) = self.gate_times {
+            out.extend(SPLIT_TAG);
+            for (id, t) in gates {
+                out.extend(id.to_le_bytes());
+                out.extend(t.to_le_bytes());
+            }
+        }
         out
     }
 
@@ -61,7 +110,9 @@ impl Ghost {
         }
         let lap_time = f64::from_le_bytes(b.get(8..16)?.try_into().ok()?);
         let n = u32::from_le_bytes(b.get(16..20)?.try_into().ok()?) as usize;
-        let body = b.get(20..20 + n.checked_mul(SAMPLE_BYTES)?)?;
+        let (body, trailer) = b
+            .get(20..)?
+            .split_at_checked(n.checked_mul(SAMPLE_BYTES)?)?;
         let f =
             |i: usize| f32::from_le_bytes(body[i * 4..i * 4 + 4].try_into().expect("4-byte slice"));
         let samples: Vec<GhostSample> = (0..n)
@@ -83,13 +134,18 @@ impl Ghost {
             && samples.len() >= 2
             && samples.iter().all(finite)
             && ordered;
-        ok.then_some(Ghost { lap_time, samples })
+        ok.then(|| Ghost {
+            lap_time,
+            samples,
+            gate_times: read_gate_times(trailer, lap_time),
+        })
     }
 }
 
 /// Samples the kart at 30 Hz during a lap.
 #[derive(Debug, Default)]
 pub struct GhostRecorder {
+    gates: [Option<(u32, f64)>; 2],
     samples: Vec<GhostSample>,
 }
 
@@ -109,9 +165,17 @@ impl GhostRecorder {
         }
     }
 
+    pub fn record_gate(&mut self, index: usize, checkpoint: usize, elapsed: f64) {
+        if let Some(slot) = self.gates.get_mut(index) {
+            *slot = u32::try_from(checkpoint).ok().map(|id| (id, elapsed));
+        }
+    }
+
     /// Ends the lap and starts a fresh recording.
     pub fn finish(&mut self, lap_time: f64) -> Ghost {
+        let [first, second] = std::mem::take(&mut self.gates);
         Ghost {
+            gate_times: first.zip(second).map(|(a, b)| [a, b]),
             lap_time,
             samples: std::mem::take(&mut self.samples),
         }
@@ -206,6 +270,49 @@ pub fn save(path: &Path, g: &Ghost) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use glam::{Quat, Vec3};
+
+    #[test]
+    fn recorded_gate_times_survive_sparse_samples_and_reset_at_the_finish() {
+        use crate::track::{TRACKS, build_track, split_gates};
+        let track = build_track(&TRACKS[0]);
+        let [a, b] = split_gates(track.id, track.checkpoints.len());
+        let mut recorder = GhostRecorder::default();
+        // The two samples alone do not cross a gate.
+        recorder.record(0.0, Vec3::ZERO, Quat::IDENTITY);
+        recorder.record(1.0, Vec3::ZERO, Quat::IDENTITY);
+        recorder.record_gate(0, a, 0.123456789);
+        recorder.record_gate(1, b, 0.987654321);
+        let bytes = recorder.finish(1.0).encode();
+        let loaded = Ghost::decode(&bytes).unwrap();
+        assert_eq!(loaded.split_time(&track.checkpoints, a), Some(0.123456789));
+        assert_eq!(loaded.split_time(&track.checkpoints, b), Some(0.987654321));
+        assert!(recorder.finish(1.0).gate_times.is_none());
+        let truncated = Ghost::decode(&bytes[..bytes.len() - 1]).unwrap();
+        assert!(truncated.split_time(&track.checkpoints, a).is_none());
+        let mut invalid = bytes;
+        let end = invalid.len();
+        invalid[end - 8..].copy_from_slice(&f64::NAN.to_le_bytes());
+        assert!(Ghost::decode(&invalid).unwrap().gate_times.is_none());
+    }
+
+    #[test]
+    fn saved_ghost_interpolates_ordered_splits_on_every_track() {
+        use crate::track::{TRACKS, build_track, split_gates};
+        for def in &TRACKS {
+            let track = build_track(def);
+            let mut recorder = GhostRecorder::default();
+            for (i, cp) in track.checkpoints.iter().enumerate().skip(1) {
+                let t = i as f32;
+                recorder.record(t - 0.125, cp.center - cp.forward, Quat::IDENTITY);
+                recorder.record(t + 0.125, cp.center + cp.forward, Quat::IDENTITY);
+            }
+            let ghost = Ghost::decode(&recorder.finish(100.0).encode()).unwrap();
+            for gate in split_gates(def.id, track.checkpoints.len()) {
+                let t = ghost.split_time(&track.checkpoints, gate).unwrap();
+                assert!((t - gate as f64).abs() < 0.001);
+            }
+        }
+    }
 
     #[test]
     fn write_atomic_creates_dirs_and_replaces() {

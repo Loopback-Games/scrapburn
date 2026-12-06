@@ -9,6 +9,31 @@ use crate::terrain;
 pub struct Canyon {
     tram: Mat4,
     whirlwind: Vec3,
+    unload: Vec3,
+}
+
+// The inside shoulder follows the bend past the cableway.
+pub(super) const CUT_START: f32 = 0.374;
+pub(super) const CUT_END: f32 = 0.431;
+const REFINERY: f32 = 0.402;
+const UNLOAD_X: f32 = -12.0;
+const FALL_TIME: f32 = 1.35;
+const SPILL_RADIUS: f32 = 3.4;
+
+// Wheel tracks leave the main lane before the cut opens and rejoin after the bend.
+pub(super) const RUT_LEAD: f32 = 0.008;
+
+pub(super) fn rut_offset(at: f32) -> f32 {
+    let t = (((at - CUT_START).min(CUT_END - at) + RUT_LEAD) / (3.4 * RUT_LEAD)).clamp(0.0, 1.0);
+    3.0 + 8.0 * t * t * (3.0 - 2.0 * t)
+}
+
+fn trolley_x(time: f32) -> f32 {
+    (time * 0.145).cos() * (SPAN - 1.5)
+}
+
+fn tipping(x: f32) -> f32 {
+    (1.0 - (x - UNLOAD_X).abs() / 5.0).clamp(0.0, 1.0)
 }
 
 const SPAN: f32 = 48.0;
@@ -300,7 +325,7 @@ impl Canyon {
             Mat4::from_rotation_translation(Quat::from_rotation_y(f.x.atan2(f.z)), line[i])
         };
         let ground = |p: Vec3| Vec3::new(p.x, terrain::height_at(line, p.x, p.z), p.z);
-        let tram = frame(0.325) * Mat4::from_rotation_y(0.24);
+        let tram = frame(REFINERY) * Mat4::from_rotation_y(0.24);
         cableway(mesh, tram);
         for x in [-SPAN, SPAN] {
             solids.push(Solid::upright_box(
@@ -391,19 +416,79 @@ impl Canyon {
                 });
             }
         }
+        let unload = tram.transform_point3(Vec3::new(UNLOAD_X, 0.0, 2.8));
         Self {
+            unload: Vec3::new(unload.x, terrain::FLAT_Y + 0.3, unload.z),
             tram,
             whirlwind: ground(frame(0.61).transform_point3(Vec3::new(35.0, 0.0, 6.0))),
         }
     }
 
     pub fn skips(&self, time: f32) -> [Mat4; 2] {
-        let x = (time * 0.145).cos() * (SPAN - 1.5);
+        let x = trolley_x(time);
         [-1.0, 1.0].map(|dir| {
             self.tram
                 * Mat4::from_translation(cable(x * dir, 2.8 * dir))
+                * Mat4::from_rotation_x(if dir > 0.0 { -0.65 * tipping(x) } else { 0.0 })
                 * Mat4::from_scale(Vec3::splat(1.4))
         })
+    }
+
+    /// Loose ore costs speed only at the discharge point after the load reaches the lane.
+    pub fn spill_drag(&self, p: Vec3, time: f32) -> f32 {
+        let d = p - self.unload;
+        let radius_sq = d.x * d.x + d.z * d.z;
+        if d.y.abs() > 3.0 || radius_sq >= SPILL_RADIUS * SPILL_RADIUS {
+            return 0.0;
+        }
+        // A kart clipping the scattered fringe keeps more speed than one in the falling stream.
+        let density = ((SPILL_RADIUS - radius_sq.sqrt()) / 1.6).clamp(0.0, 1.0);
+        3.8 * density * tipping(trolley_x(time - FALL_TIME))
+    }
+
+    pub fn falling_ore(&self, time: f32, eye: Vec3, particles: &mut Vec<ParticleInstance>) {
+        if eye.distance_squared(self.unload) > 230.0_f32.powi(2) {
+            return;
+        }
+        // Ground-level dust follows the arriving load and marks the affected width.
+        let impact = tipping(trolley_x(time - FALL_TIME));
+        if impact > 0.0 {
+            for i in 0..12 {
+                let progress = (time * 1.8 + i as f32 / 12.0).fract();
+                let angle = i as f32 * 2.4;
+                let radius = SPILL_RADIUS * progress;
+                let pos = self.unload
+                    + Vec3::new(
+                        radius * angle.cos(),
+                        0.35 + progress * 0.5,
+                        radius * angle.sin(),
+                    );
+                particles.push(ParticleInstance {
+                    pos: pos.to_array(),
+                    size: 1.0 + progress * 1.5,
+                    color: [0.72, 0.46, 0.24, 0.60 * (1.0 - progress) * impact],
+                });
+            }
+        }
+        for i in 0..42 {
+            let age = (i as f32 / 42.0 + time / FALL_TIME).fract();
+            let emitted = time - age * FALL_TIME;
+            let x = trolley_x(emitted);
+            if tipping(x) <= 0.02 {
+                continue;
+            }
+            let start = self.skips(emitted)[1].transform_point3(Vec3::new(0.0, -4.4, 1.1));
+            let angle = i as f32 * 2.4;
+            let end = self.unload
+                + Vec3::new(angle.cos(), 0.0, angle.sin()) * (0.6 + (i % 5) as f32 * 0.56);
+            let mut pos = start.lerp(end, age);
+            pos.y = start.y + (end.y - start.y) * age * age;
+            particles.push(ParticleInstance {
+                pos: pos.to_array(),
+                size: 0.7 + age * 0.6,
+                color: [0.54, 0.29, 0.10, 0.92],
+            });
+        }
     }
 
     pub fn dust_devil(&self, time: f32, eye: Vec3, particles: &mut Vec<ParticleInstance>) {
@@ -439,6 +524,89 @@ impl Canyon {
 mod tests {
     use super::*;
     use crate::track::{ROAD_HALF_WIDTH, SAND_SHOULDER_WIDTH, TRACKS, build_track};
+
+    #[test]
+    fn refinery_cut_has_road_grip_and_only_the_inside_line_gets_the_spill() {
+        let track = build_track(&TRACKS[0]);
+        let canyon = track.canyon.as_ref().unwrap();
+        let hit = |p| {
+            track
+                .collision
+                .raycast(p + Vec3::Y * 4.0, Vec3::NEG_Y, 9.0)
+                .unwrap()
+        };
+        let n = track.centerline.len() - 1;
+        let start = (CUT_START * n as f32).ceil() as usize + 1;
+        let end = (CUT_END * n as f32) as usize;
+        let mut inside = Vec::new();
+        for i in start..end {
+            let c = track.centerline[i];
+            let right = (track.centerline[i + 1] - c).cross(Vec3::Y).normalize();
+            let p = c + right * 10.8;
+            assert_eq!(
+                hit(p).surface,
+                rivet_physics::Surface::Road,
+                "inside cut at {i}"
+            );
+            inside.push(p);
+        }
+        // From the approach through the merge, both visible wheel tracks have road grip.
+        let lo = ((CUT_START - RUT_LEAD) * n as f32) as usize;
+        let hi = ((CUT_END + RUT_LEAD) * n as f32).ceil() as usize;
+        for i in lo..=hi {
+            let c = track.centerline[i];
+            let right = (track.centerline[i + 1] - c).cross(Vec3::Y).normalize();
+            for wheel in [-0.85, 0.85] {
+                let offset = rut_offset(i as f32 / n as f32) + wheel;
+                assert_eq!(
+                    hit(c + right * offset).surface,
+                    rivet_physics::Surface::Road,
+                    "rut at {i}"
+                );
+            }
+        }
+        let length = |points: &[Vec3]| points.windows(2).map(|w| w[0].distance(w[1])).sum::<f32>();
+        assert!(length(&inside) + 2.0 < length(&track.centerline[start..end]));
+        let impact = (UNLOAD_X / (SPAN - 1.5)).acos() / 0.145 + FALL_TIME;
+        let core = canyon.spill_drag(canyon.unload, impact);
+        let fringe = canyon.spill_drag(canyon.unload + Vec3::X * 3.0, impact);
+        assert!(fringe > 0.0 && fringe < core * 0.5);
+        assert_eq!(
+            canyon.spill_drag(canyon.unload + Vec3::X * (SPILL_RADIUS + 0.01), impact),
+            0.0
+        );
+        assert!(inside.iter().any(|&p| canyon.spill_drag(p, impact) > 3.0));
+        assert!(inside.iter().all(|&p| canyon.spill_drag(p, 0.0) == 0.0));
+        assert!(
+            track
+                .centerline
+                .iter()
+                .all(|&p| canyon.spill_drag(p, impact) == 0.0)
+        );
+        // Drive through the same spot with the bucket dry and unloading. Exercise the race
+        // step so this also catches a disconnected hazard or a spill above the ground.
+        let cross = |time: f32| {
+            use crate::race::{Phase, Race};
+            use rivet_physics::{DriveInput, VehicleState};
+            let mut race = Race::new(&track, 1, true, 3);
+            race.phase = Phase::Racing;
+            race.time = f64::from(time);
+            let i = (REFINERY * n as f32) as usize;
+            let f = (track.centerline[i + 1] - track.centerline[i]).normalize();
+            let start = hit(canyon.unload - f * 2.0).point + Vec3::Y * 0.6;
+            let kart = &mut race.racers[0].state;
+            *kart = VehicleState::spawn(start, f.x.atan2(f.z));
+            kart.velocity = f * 22.0;
+            for _ in 0..12 {
+                race.step(&track, DriveInput::default(), 1.0 / 60.0);
+            }
+            race.racers[0].state.speed()
+        };
+        assert!(cross(impact) + 3.0 < cross(0.0));
+        let mut ore = Vec::new();
+        canyon.falling_ore(impact - 0.2, canyon.unload, &mut ore);
+        assert!(!ore.is_empty());
+    }
 
     #[test]
     fn canyon_landmarks_leave_room_to_drive() {

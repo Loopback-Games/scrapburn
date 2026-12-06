@@ -21,8 +21,6 @@ const FOV_FULL_SPEED: f32 = 48.0;
 const PIVOT_HEIGHT: f32 = 1.0;
 /// Gap kept between the eye and a wall, so the near plane never cuts into it.
 const WALL_MARGIN: f32 = 0.45;
-/// Closest the camera is pulled in toward the pivot.
-const MIN_REACH: f32 = 0.8;
 /// How fast the camera eases back out once a wall stops blocking it (1/s).
 const REACH_RECOVERY: f32 = 3.0;
 
@@ -150,7 +148,7 @@ impl ChaseCamera {
         }
         let dir = ray / len;
         let allowed = match cast(self.pivot, dir, len + WALL_MARGIN) {
-            Some(t) => ((t - WALL_MARGIN).max(MIN_REACH) / len).min(1.0),
+            Some(t) => ((t - WALL_MARGIN).max(0.0) / len).min(1.0),
             None => 1.0,
         };
         if allowed < self.reach {
@@ -219,13 +217,7 @@ impl ChaseCamera {
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let proj = glam::camera::rh::proj::directx::perspective(
-            self.fov.to_radians(),
-            aspect.max(0.01),
-            0.1,
-            3000.0,
-        );
-        proj * glam::camera::rh::view::look_at_mat4(self.pos, self.target, Vec3::Y)
+        self.proj(aspect) * glam::camera::rh::view::look_at_mat4(self.pos, self.target, Vec3::Y)
     }
 }
 
@@ -305,6 +297,14 @@ mod tests {
             let t = (wall_z - o.z) / d.z;
             (t >= 0.0 && t <= max).then_some(t)
         }
+    }
+
+    #[test]
+    fn close_wall_never_pushes_the_camera_behind_its_face() {
+        let mut cam = ChaseCamera::default();
+        cam.update(Vec3::ZERO, Quat::IDENTITY, 0., 1. / 60.);
+        cam.keep_clear(wall_at(-0.30), 1. / 60.);
+        assert!(cam.eye().z > -0.30);
     }
 
     #[test]

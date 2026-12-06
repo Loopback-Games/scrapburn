@@ -7,6 +7,6 @@ pub mod music;
 pub mod output;
 pub mod songs;
 
-pub use mixer::{Bus, Command, Mixer, Sfx};
+pub use mixer::{Bus, Command, EngineVoice, Mixer, Sfx, engine_rpm};
 pub use output::Audio;
 pub use songs::{Theme, ThemeInfo};

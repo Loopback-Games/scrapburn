@@ -41,6 +41,7 @@ pub struct TriMesh {
     positions: Vec<Vec3>,
     indices: Vec<[u32; 3]>,
     surfaces: Vec<Surface>,
+    normals: Vec<Vec3>,
     origin: Vec2,
     cell: f32,
     nx: usize,
@@ -83,7 +84,17 @@ impl TriMesh {
             .max(extent.y / MAX_CELLS_PER_AXIS as f32);
         let nx = ((extent.x / cell).floor() as usize + 1).max(1);
         let nz = ((extent.y / cell).floor() as usize + 1).max(1);
+        let normals = indices
+            .iter()
+            .map(|&[i, j, k]| {
+                let a = positions[i as usize];
+                (positions[j as usize] - a)
+                    .cross(positions[k as usize] - a)
+                    .normalize_or_zero()
+            })
+            .collect();
         let mut mesh = Self {
+            normals,
             positions,
             indices,
             surfaces,
@@ -211,7 +222,7 @@ impl TriMesh {
                     && ht <= max_t
                     && best.is_none_or(|h| ht < h.t)
                 {
-                    let mut n = (b - a).cross(c - a).normalize_or_zero();
+                    let mut n = self.normals[t as usize];
                     if n.dot(dir) > 0.0 {
                         n = -n;
                     }
@@ -248,18 +259,37 @@ impl TriMesh {
 
     /// Appends one contact per distinct surface the sphere penetrates.
     pub fn sphere_contacts(&self, center: Vec3, radius: f32, out: &mut Vec<Contact>) {
+        self.filtered_contacts(center, radius, out, |_| true);
+    }
+
+    pub(crate) fn filtered_contacts(
+        &self,
+        center: Vec3,
+        radius: f32,
+        out: &mut Vec<Contact>,
+        accept: impl Fn(Vec3) -> bool,
+    ) {
         let r2 = Vec2::splat(radius);
         let (x0, x1, z0, z1) = self.cell_range(center.xz() - r2, center.xz() + r2);
         let mut seen: Vec<u32> = Vec::new();
-        for z in z0..=z1 {
-            for x in x0..=x1 {
-                seen.extend_from_slice(self.cell_tris(x, z));
+        let candidates = if x0 == x1 && z0 == z1 {
+            self.cell_tris(x0, z0)
+        } else {
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    seen.extend_from_slice(self.cell_tris(x, z));
+                }
             }
-        }
-        seen.sort_unstable();
-        seen.dedup();
+            seen.sort_unstable();
+            seen.dedup();
+            &seen
+        };
         let first = out.len();
-        for t in seen {
+        for &t in candidates {
+            let face_normal = self.normals[t as usize];
+            if !accept(face_normal) {
+                continue;
+            }
             let [a, b, c] = self.tri(t as usize);
             let p = closest_point_on_triangle(center, a, b, c);
             let d = center - p;
@@ -268,7 +298,6 @@ impl TriMesh {
                 continue;
             }
             let dist = dist2.sqrt();
-            let face_normal = (b - a).cross(c - a).normalize_or_zero();
             let normal = if dist > 1e-6 { d / dist } else { face_normal };
             let depth = radius - dist;
             // Merge with an existing contact on the same surface (shared edges, coplanar tris).
@@ -420,6 +449,23 @@ mod tests {
             "{:?}",
             h.point
         );
+    }
+
+    #[test]
+    fn wall_query_keeps_contact_at_a_shared_floor_edge() {
+        // Both faces end at the same edge. From outside the corner, their
+        // closest points and push directions coincide.
+        let mesh = TriMesh::new(
+            vec![Vec3::ZERO, Vec3::Z * 4., Vec3::X * 4., Vec3::Y * 4.],
+            vec![[0, 1, 2], [0, 3, 1]],
+            1.,
+        );
+        let mut contacts = Vec::new();
+        mesh.filtered_contacts(Vec3::new(-0.2, -0.2, 1.), 0.5, &mut contacts, |n| {
+            n.y.abs() < 0.5
+        });
+        assert_eq!(contacts.len(), 1);
+        assert!(contacts[0].face_normal.y.abs() < 0.5);
     }
 
     #[test]

@@ -428,7 +428,31 @@ pub fn fit_buggy_frame(body: &mut MeshData, design: usize) {
         }
         body.append(&bore);
     }
+    // Vented sidepod covers mounted on the Speedster's existing bodywork.
     if design == 2 {
+        for side in [-1., 1.] {
+            let normal = Vec3::X * side;
+            let target = Vec3::new(side * width, lo[1] + (hi[1] - lo[1]) * 0.28, -0.23);
+            if let Some(mount) = body_mount(body, target, normal) {
+                let center = Vec3::from_array(mount.pos);
+                offroad::panel(
+                    body,
+                    center,
+                    Vec3::new(0.034, 0.088, 0.24),
+                    0.,
+                    [0.17, 0.19, 0.20, 0.],
+                );
+                for slot in 0..5 {
+                    offroad::panel(
+                        body,
+                        center + normal * 0.037 + Vec3::Z * (slot as f32 - 2.) * 0.078,
+                        Vec3::new(0.014, 0.076, 0.014),
+                        -0.29,
+                        steel,
+                    );
+                }
+            }
+        }
         return;
     }
     for side in [-1.0, 1.0] {
@@ -445,6 +469,28 @@ pub fn fit_buggy_frame(body: &mut MeshData, design: usize) {
             steel,
         );
     }
+    // Recessed louvers in the Scrapper's rear cage and a barred cargo
+    // bulkhead on the Warrig have different silhouettes in the chase view.
+    let crossbars = if design == 1 { 3 } else { 5 };
+    for rib in 1..=crossbars {
+        let t = rib as f32 / (crossbars + 1) as f32;
+        let rail = Vec3::new(
+            width * (0.57 - 0.08 * t),
+            0.14 + (roof - 0.14) * t,
+            -1.16 + 0.83 * t,
+        );
+        if design == 1 {
+            chassis_tube(body, rail, rail * Vec3::new(-1., 1., 1.), 0.026, steel);
+        } else {
+            offroad::panel(
+                body,
+                Vec3::new(0., rail.y, rail.z),
+                Vec3::new(rail.x, 0.016, 0.061),
+                -0.29,
+                [0.23, 0.26, 0.27, 0.],
+            );
+        }
+    }
     for (y, z, fraction) in [(roof, -0.33, 0.49), (0.14, -1.16, 0.57)] {
         let side = width * fraction;
         chassis_tube(
@@ -455,6 +501,14 @@ pub fn fit_buggy_frame(body: &mut MeshData, design: usize) {
             steel,
         );
     }
+}
+
+fn body_mount(body: &MeshData, target: Vec3, direction: Vec3) -> Option<&Vertex> {
+    let score = |v: &Vertex| Vec3::from_array(v.pos).distance_squared(target);
+    body.vertices
+        .iter()
+        .filter(|v| Vec3::from_array(v.normal).dot(direction) > 0.6)
+        .min_by(|a, b| score(a).total_cmp(&score(b)))
 }
 
 /// Mount marker lamps on the actual front and rear bodywork of each chassis.
@@ -473,35 +527,32 @@ pub fn add_marker_lamps(body: &mut MeshData) {
         };
         for side in [-1.0, 1.0] {
             let target = Vec3::new(width * 0.30 * side, lo[1] + height * 0.43, z);
-            let score = |v: &Vertex| Vec3::from_array(v.pos).distance_squared(target);
-            if let Some(mount) = body
-                .vertices
-                .iter()
-                .filter(|v| Vec3::from_array(v.normal).dot(direction) > 0.6)
-                .min_by(|a, b| score(a).total_cmp(&score(b)))
-            {
+            if let Some(mount) = body_mount(body, target, direction) {
                 let normal = Vec3::from_array(mount.normal).normalize();
                 let mount_pos = Vec3::from_array(mount.pos);
                 let rotation = glam::Quat::from_rotation_arc(direction, normal);
-                for (half, offset, tint, flags) in [
+                let housing = (
+                    Vec3::new(0.118, 0.048, 0.032),
+                    Vec3::ZERO,
+                    [0.17, 0.19, 0.21, 0.],
+                    0,
+                );
+                // Recess three lens cells in a common bezel so the dark dividers
+                // remain visible against a brightly lit body panel.
+                let lenses = [-0.066, 0., 0.066].map(|x| {
                     (
-                        Vec3::new(0.115, 0.047, 0.034),
-                        0.0,
-                        [0.19, 0.21, 0.22, 0.0],
-                        0,
-                    ),
-                    (
-                        Vec3::new(0.090, 0.026, 0.010),
-                        0.038,
+                        Vec3::new(0.028, 0.029, 0.012),
+                        direction * 0.035 + Vec3::X * x,
                         color,
                         rivet_render::EMISSIVE,
-                    ),
-                ] {
+                    )
+                });
+                for (half, offset, tint, flags) in std::iter::once(housing).chain(lenses) {
                     let mut part = rivet_render::box_mesh(half, tint);
                     for vertex in &mut part.vertices {
-                        vertex.pos =
-                            (mount_pos + normal * offset + rotation * Vec3::from_array(vertex.pos))
-                                .to_array();
+                        vertex.pos = (mount_pos
+                            + rotation * (offset + Vec3::from_array(vertex.pos)))
+                        .to_array();
                         vertex.normal = (rotation * Vec3::from_array(vertex.normal)).to_array();
                         vertex.material = material(0, 0, rivet_render::UNTEXTURED | flags);
                     }

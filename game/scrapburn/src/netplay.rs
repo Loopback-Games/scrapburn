@@ -17,13 +17,13 @@ use crate::combat::{CombatEvent, CombatNet, ItemKind};
 use crate::race::{Phase, Race, RaceEvent};
 
 /// Identifies Scrapburn and its network protocol version ("NAI" + version).
-pub const GAME_ID: u32 = 0x4e41_4906;
+pub const GAME_ID: u32 = 0x4e41_4908;
 /// Default UDP port (a nod to the arena shooters of old).
 pub const DEFAULT_PORT: u16 = 27960;
 /// Remote players per host (the host makes eight).
 pub const MAX_PEERS: usize = 7;
 /// Most racers a snapshot may describe.
-const MAX_RACERS: usize = 12;
+pub(crate) const MAX_RACERS: usize = 12;
 /// Race events kept for clients that have not acknowledged them yet.
 const EVENT_LOG: usize = 96;
 
@@ -133,6 +133,9 @@ fn item_code(i: Option<ItemKind>) -> u8 {
         Some(ItemKind::Nailer) => 1,
         Some(ItemKind::Harpoon) => 2,
         Some(ItemKind::PlasmaOrb) => 3,
+        Some(ItemKind::Scattershot) => 4,
+        Some(ItemKind::Shockwave) => 5,
+        Some(ItemKind::HolyGrenade) => 6,
     }
 }
 
@@ -142,6 +145,9 @@ fn item_from(c: u8) -> Result<Option<ItemKind>, WireError> {
         1 => Some(ItemKind::Nailer),
         2 => Some(ItemKind::Harpoon),
         3 => Some(ItemKind::PlasmaOrb),
+        4 => Some(ItemKind::Scattershot),
+        5 => Some(ItemKind::Shockwave),
+        6 => Some(ItemKind::HolyGrenade),
         _ => return Err(WireError::Invalid("item")),
     })
 }
@@ -186,6 +192,10 @@ fn put_event(w: &mut Writer, e: &RaceEvent) {
             }
             CombatEvent::Zap { victim } => {
                 w.u8(14).u8(victim as u8);
+            }
+            CombatEvent::HolyBlast { pos } => {
+                w.u8(16);
+                put_vec3(w, pos);
             }
             CombatEvent::Explode { victim, pos } => {
                 w.u8(15).u8(victim as u8);
@@ -237,6 +247,7 @@ fn get_event(r: &mut Reader, racers: usize) -> Result<RaceEvent, WireError> {
         }),
         13 => RaceEvent::Combat(CombatEvent::Slingshot { racer: idx(r)? }),
         14 => RaceEvent::Combat(CombatEvent::Zap { victim: idx(r)? }),
+        16 => RaceEvent::Combat(CombatEvent::HolyBlast { pos: get_vec3(r)? }),
         15 => RaceEvent::Combat(CombatEvent::Explode {
             victim: idx(r)?,
             pos: get_vec3(r)?,
@@ -533,14 +544,26 @@ impl Snapshot {
         let hooks = if extras { c.hooks.len().min(8) } else { 0 };
         // Room left after orbs, hooks, the counts and at least a few events.
         let fixed = orbs * 13 + hooks * 15 + 3 + 4 + 1 + 2 + 4 * MAX_EVENT_BYTES;
-        let room = STATE_BUDGET.saturating_sub(w.len() + fixed);
+        let room = STATE_BUDGET.saturating_sub(w.len() + fixed + 1);
+        let grenades = if extras {
+            c.grenades.len().min(room / 14).min(255)
+        } else {
+            0
+        };
+        w.u8(grenades as u8);
+        for g in c.grenades.iter().take(grenades) {
+            put_vec3(&mut w, g.pos);
+            w.u8(g.owner as u8).u8((g.fuse * 60.).ceil() as u8);
+        }
+        let room = room - grenades * 14;
         let nails = if extras {
-            c.nails.len().min(room / 24).min(255)
+            c.nails.len().min(room / 25).min(255)
         } else {
             0
         };
         w.u8(nails as u8);
-        for &(p, v) in c.nails.iter().take(nails) {
+        for &(p, v, item) in c.nails.iter().take(nails) {
+            w.u8(item_code(Some(item)));
             put_vec3(&mut w, p);
             put_vec3(&mut w, v);
         }
@@ -622,9 +645,26 @@ impl Snapshot {
         let held = (0..nh)
             .map(|_| item_from(r.u8()?))
             .collect::<Result<_, _>>()?;
+        let ng = r.u8()?;
+        let mut grenades = Vec::new();
+        for _ in 0..ng {
+            let pos = get_vec3(r)?;
+            let owner = r.u8()? as usize;
+            let fuse = r.u8()? as f32 / 60.;
+            if owner >= n || fuse > crate::combat::GRENADE_FUSE {
+                return Err(WireError::Invalid("grenade"));
+            }
+            grenades.push(crate::combat::Grenade { pos, owner, fuse });
+        }
         let nn = r.u8()? as usize;
         let nails = (0..nn)
-            .map(|_| Ok((get_vec3(r)?, get_vec3(r)?)))
+            .map(|_| {
+                let item = match item_from(r.u8()?)? {
+                    Some(i @ (ItemKind::Nailer | ItemKind::Scattershot)) => i,
+                    _ => return Err(WireError::Invalid("bolt type")),
+                };
+                Ok((get_vec3(r)?, get_vec3(r)?, item))
+            })
             .collect::<Result<_, WireError>>()?;
         let no = r.u8()? as usize;
         let mut orbs = Vec::new();
@@ -665,6 +705,7 @@ impl Snapshot {
             time,
             racers,
             combat: CombatNet {
+                grenades,
                 boxes,
                 held,
                 nails,
@@ -1434,7 +1475,13 @@ mod tests {
         }
         // A busy moment: lots of nails in the air and a pile of events.
         let mut combat = race.combat.net();
-        combat.nails = vec![(Vec3::ONE, Vec3::X); 60];
+        combat.grenades.push(crate::combat::Grenade {
+            pos: Vec3::X,
+            owner: 1,
+            fuse: 1.5,
+        });
+        combat.held[2] = Some(ItemKind::HolyGrenade);
+        combat.nails = vec![(Vec3::ONE, Vec3::X, ItemKind::Scattershot); 60];
         let snap = Snapshot {
             combat,
             ..snapshot(&race, 7, setup(), 2, 40, vec![RaceEvent::Go; 120])
@@ -1455,7 +1502,9 @@ mod tests {
             !back.events.is_empty() && back.events.len() < 120,
             "events trimmed to fit"
         );
-        assert!(!back.combat.nails.is_empty());
+        assert_eq!(back.combat.nails.first(), snap.combat.nails.first());
+        assert_eq!(back.combat.grenades, snap.combat.grenades);
+        assert_eq!(back.combat.held, snap.combat.held);
     }
 
     #[test]
@@ -1718,7 +1767,7 @@ mod tests {
             r.name = rivet_net::clean_name(&"Жжжжжжжжжжжжжжжжжжжж".repeat(3)).into();
         }
         let mut combat = race.combat.net();
-        combat.nails = vec![(Vec3::ONE, Vec3::X); 80];
+        combat.nails = vec![(Vec3::ONE, Vec3::X, ItemKind::Scattershot); 80];
         combat.orbs = vec![(Vec3::ONE, 0); 4];
         combat.hooks = vec![(0, Vec3::ONE, Some(1)); 8];
         let snap = Snapshot {

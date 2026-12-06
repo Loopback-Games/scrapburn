@@ -247,7 +247,25 @@ const KART_RESTITUTION: f32 = 0.3;
 /// Share of the heading error to the wall tangent removed per wall-contact tick.
 const WALL_ALIGN: f32 = 0.35;
 /// Collision spheres along the kart (offsets from the center, toward the nose).
-const BODY_SPHERES: [f32; 3] = [-0.75, 0.0, 0.75];
+const BODY_STATIONS: [f32; 3] = [-1., 0., 1.];
+
+/// Chassis centerline half-length, bumper radius, and collision mass.
+#[derive(Debug, Clone, Copy)]
+pub struct BodyContact {
+    radius: f32,
+    reach: f32,
+    mass: f32,
+}
+
+impl BodyContact {
+    pub fn new(params: &VehicleParams, mass: f32) -> Self {
+        Self {
+            radius: params.body_radius,
+            reach: params.half_wheelbase * (0.75 / 0.90),
+            mass,
+        }
+    }
+}
 
 fn approach(v: f32, target: f32, rate: f32) -> f32 {
     if v < target {
@@ -487,21 +505,24 @@ pub fn step_graded(
     let substeps = ((travel / 0.3).ceil() as usize).clamp(1, 8);
     let sub_dt = dt / substeps as f32;
     let mut contacts: Vec<Contact> = Vec::new();
+    let body = BodyContact::new(p, p.mass);
     for _ in 0..substeps {
         state.position += state.velocity * sub_dt;
-        let fwd_axis = state.rotation * Vec3::Z;
-        for offset in BODY_SPHERES {
+        for station in BODY_STATIONS {
             contacts.clear();
-            world.sphere_contacts(
-                state.position + fwd_axis * offset,
-                p.body_radius,
+            world.filtered_contacts(
+                state.position + state.forward() * (station * body.reach),
+                body.radius,
                 &mut contacts,
+                |n| n.y.abs() < GROUND_NORMAL_Y,
             );
-            for c in contacts
-                .iter()
-                .filter(|c| c.face_normal.y.abs() < GROUND_NORMAL_Y)
-            {
-                state.position += c.normal * c.depth;
+            let start = state.position;
+            for c in &contacts {
+                let remaining = c.depth - (state.position - start).dot(c.normal);
+                if remaining <= 0. {
+                    continue;
+                }
+                state.position += c.normal * remaining;
                 let into = state.velocity.dot(c.normal);
                 if into < 0.0 {
                     let speed_before = state.velocity.length().max(1e-3);
@@ -552,13 +573,81 @@ pub fn collide_karts(
     radius: f32,
 ) {
     let d = b.position - a.position;
-    let dist = d.length();
-    if dist >= 2.0 * radius || dist < 1e-6 {
+    separate(a, mass_a, b, mass_b, d, radius * 2.);
+}
+
+/// Resolves a single contact between the rounded chassis of two karts.
+pub fn collide_chassis(
+    a: &mut VehicleState,
+    shape_a: BodyContact,
+    b: &mut VehicleState,
+    shape_b: BodyContact,
+) {
+    let centers = b.position - a.position;
+    let radius = shape_a.radius + shape_b.radius;
+    if centers.length_squared() >= (radius + shape_a.reach + shape_b.reach).powi(2) {
         return;
     }
-    let n = d / dist;
+    // Closest points on two bounded centerlines. Start with the closest point on
+    // the infinite lines and clamp to the endpoints, reprojecting after each clamp.
+    let (u, v) = (a.forward(), b.forward());
+    let uv = u.dot(v);
+    let (cu, cv) = (centers.dot(u), centers.dot(v));
+    let denom = u.cross(v).length_squared();
+    let along_a = if denom > 1e-6 {
+        ((cu - cv * uv) / denom).clamp(-shape_a.reach, shape_a.reach)
+    } else {
+        0.
+    };
+    let along_b = (uv * along_a - cv).clamp(-shape_b.reach, shape_b.reach);
+    let along_a = (cu + uv * along_b).clamp(-shape_a.reach, shape_a.reach);
+    let nearest = centers + v * along_b - u * along_a;
+    if nearest.length_squared() < 1e-10 {
+        // Intersecting centerlines have no unique contact normal. Push the karts
+        // apart along their centers, far enough to clear both rounded ends.
+        let normal = centers.normalize_or(a.rotation * Vec3::X);
+        let extent =
+            radius + shape_a.reach * u.dot(normal).abs() + shape_b.reach * v.dot(normal).abs();
+        resolve_impact(
+            a,
+            shape_a.mass,
+            b,
+            shape_b.mass,
+            normal,
+            extent - centers.dot(normal),
+        );
+    } else {
+        separate(a, shape_a.mass, b, shape_b.mass, nearest, radius);
+    }
+}
+
+fn separate(
+    a: &mut VehicleState,
+    mass_a: f32,
+    b: &mut VehicleState,
+    mass_b: f32,
+    d: Vec3,
+    radius_sum: f32,
+) {
+    let dist = d.length();
+    if dist >= radius_sum {
+        return;
+    }
+    let n = d
+        .try_normalize()
+        .unwrap_or_else(|| (b.position - a.position).normalize_or(a.rotation * Vec3::X));
+    resolve_impact(a, mass_a, b, mass_b, n, radius_sum - dist);
+}
+
+fn resolve_impact(
+    a: &mut VehicleState,
+    mass_a: f32,
+    b: &mut VehicleState,
+    mass_b: f32,
+    n: Vec3,
+    overlap: f32,
+) {
     let total = mass_a + mass_b;
-    let overlap = 2.0 * radius - dist;
     a.position -= n * overlap * (mass_b / total);
     b.position += n * overlap * (mass_a / total);
     let closing = (b.velocity - a.velocity).dot(n);
@@ -1074,6 +1163,46 @@ mod tests {
                 - std::f32::consts::PI;
             assert!(d.abs() < 0.15, "{secs} s spin ended {d:.2} rad off");
         }
+    }
+
+    #[test]
+    fn bumpers_separate_end_to_end_without_widening_the_chassis() {
+        let shape = BodyContact::new(&VehicleParams::default(), 300.);
+        for (offset, expected) in [
+            (Vec3::Z * 2.75, true),
+            (Vec3::X * 2.0, false),
+            (Vec3::Y * 2.0, false),
+        ] {
+            let mut a = VehicleState::spawn(Vec3::ZERO, 0.);
+            let mut b = VehicleState::spawn(offset, 0.);
+            collide_chassis(&mut a, shape, &mut b, shape);
+            assert_eq!(a.position != Vec3::ZERO, expected);
+            if expected {
+                assert!(
+                    a.position.distance(b.position) >= 2. * (shape.reach + shape.radius) - 1e-4
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deeply_overlapping_collinear_karts_clear_both_bumpers() {
+        let shape = BodyContact::new(&VehicleParams::default(), 300.);
+        let mut a = VehicleState::spawn(Vec3::ZERO, 0.);
+        let mut b = VehicleState::spawn(Vec3::Z * shape.reach, 0.);
+        collide_chassis(&mut a, shape, &mut b, shape);
+        assert!((b.position.z - a.position.z - 2. * (shape.reach + shape.radius)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn offset_side_swipe_separates_without_a_fore_aft_kick() {
+        let shape = BodyContact::new(&VehicleParams::default(), 300.);
+        let mut a = VehicleState::spawn(Vec3::ZERO, 0.);
+        let offset = Vec3::new(2. * shape.radius - 0.01, 0., shape.reach * 0.5);
+        let mut b = VehicleState::spawn(offset, 0.);
+        collide_chassis(&mut a, shape, &mut b, shape);
+        assert!((b.position.x - a.position.x - 2. * shape.radius).abs() < 1e-5);
+        assert_eq!(b.position.z - a.position.z, offset.z);
     }
 
     #[test]
